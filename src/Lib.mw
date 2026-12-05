@@ -1,0 +1,48 @@
+-- WebSocket: RFC 6455 WebSockets, a client over `ws://` and `wss://`, and a
+-- small server.
+--
+--   use WebSocket (connect, sendText, receive, close, errorMessage)
+--   use WebSocket.Message.*
+--
+--   fun main () =
+--     match connect "ws://127.0.0.1:9001/echo" with
+--     | Err e -> println (errorMessage e)
+--     | Ok ws ->
+--         let _ = sendText ws "hello" in
+--         match receive ws with
+--         | Ok (Text t, ws) -> let _ = println t in close ws 1000 "done"
+--         | Ok (_, ws) -> close ws 1000 "done"
+--         | Err e -> println (errorMessage e)
+--
+-- A connection is a `Socket`, and a `Socket` is a value: `receive` answers
+-- the message and the socket as it is after it, which the next `receive`
+-- takes. Sending answers only whether the message went. Messages are whole
+-- when they arrive -- fragments are joined -- and a ping is answered with
+-- its pong before `receive` hands it over.
+--
+-- What the protocol forbids is refused as RFC 6455 says: a frame with a
+-- reserved bit or opcode, an unmasked client frame or a masked server one, a
+-- control frame that is fragmented or longer than 125 bytes, a continuation
+-- with nothing to continue, fail the connection with 1002; text that is not
+-- UTF-8 with 1007; a message larger than `maxMessage` with 1009.
+--
+-- `receiveWithin` waits only so long, keeping what it read of a message that
+-- has not finished arriving: what a loop that has other things to do between
+-- messages -- a heartbeat -- is written with.
+--
+-- The server side takes a stream a `Std.Net` listener accepted: `accept`
+-- answers its handshake, and `serveOn` gives each connection a thread.
+
+mod Sha1
+mod Utf8
+@pub mod Frame
+@pub mod Handshake
+mod Conn
+@cfg(test)
+mod Tests
+
+@pub use WebSocket.Conn
+@pub use WebSocket.Conn.Message.*
+@pub use WebSocket.Sha1 (sha1)
+@pub use WebSocket.Utf8 (valid)
+@pub use WebSocket.Handshake (Request, Url, parseUrl, acceptFor)

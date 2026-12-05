@@ -1,0 +1,117 @@
+-- Frames, written and read: RFC 6455 section 5.7's examples, the three
+-- sizes of length, and every frame `decode` must refuse.
+
+use Std.Test (assertEq)
+use Std.String as S
+use WebSocket.Frame (Frame, Opcode, Decoded, Rules, encode, decode, mask)
+
+def fromClient : Rules = Rules { masked = True, maxPayload = 1048576 }
+
+def fromServer : Rules = Rules { masked = False, maxPayload = 1048576 }
+
+fun frame (op : Opcode) (fin : Bool) (payload : #[UInt8]) : Frame =
+  Frame { fin, opcode = op, payload }
+
+def hello : #[UInt8] = stringToBytes "Hello"
+
+-- RFC 6455 section 5.7: "Hello", one unmasked frame.
+@test fun anUnmaskedText () =
+  let (wire : #[UInt8]) = #[0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f] in
+  let a = assertEq (encode (frame Opcode.Text True hello) bytesEmpty) wire "written" in
+  assertEq (decode fromServer wire 0) (Decoded.Got (frame Opcode.Text True hello) 7) "read"
+
+-- ... and masked, with the key 37 fa 21 3d.
+@test fun aMaskedText () =
+  let (key : #[UInt8]) = #[0x37, 0xfa, 0x21, 0x3d] in
+  let (wire : #[UInt8]) = #[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58] in
+  let a = assertEq (encode (frame Opcode.Text True hello) key) wire "written" in
+  assertEq (decode fromClient wire 0) (Decoded.Got (frame Opcode.Text True hello) 11) "read"
+
+-- ... in two fragments, "Hel" and "lo".
+@test fun aFragmentedText () =
+  let (wire : #[UInt8]) = #[0x01, 0x03, 0x48, 0x65, 0x6c, 0x80, 0x02, 0x6c, 0x6f] in
+  let a =
+    assertEq
+      (decode fromServer wire 0)
+      (Decoded.Got (frame Opcode.Text False (stringToBytes "Hel")) 5)
+      "first"
+  in assertEq
+       (decode fromServer wire 5)
+       (Decoded.Got (frame Opcode.Continuation True (stringToBytes "lo")) 9)
+       "second"
+
+-- ... a ping, and its pong, masked.
+@test fun aPingAndItsPong () =
+  let (ping : #[UInt8]) = #[0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f] in
+  let (pong : #[UInt8]) = #[0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58] in
+  let a = assertEq (encode (frame Opcode.Ping True hello) bytesEmpty) ping "ping" in
+  assertEq (encode (frame Opcode.Pong True hello) #[0x37, 0xfa, 0x21, 0x3d]) pong "pong"
+
+fun zeros (n : Int) : #[UInt8] = stringToBytes (S.repeat "\0" n)
+
+-- The header's length: 7 bits to 125, 16 bits to 65535, 64 bits after.
+@test fun theThreeLengths () =
+  let head = \n -> bytesSlice (encode (frame Opcode.Binary True (zeros n)) bytesEmpty) 0 10 in
+  let (h125 : #[UInt8]) = #[0x82, 0x7D, 0, 0, 0, 0, 0, 0, 0, 0] in
+  let (h126 : #[UInt8]) = #[0x82, 0x7E, 0x00, 0x7E, 0, 0, 0, 0, 0, 0] in
+  let (h256 : #[UInt8]) = #[0x82, 0x7E, 0x01, 0x00, 0, 0, 0, 0, 0, 0] in
+  let (h65535 : #[UInt8]) = #[0x82, 0x7E, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0] in
+  let (h65536 : #[UInt8]) = #[0x82, 0x7F, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00] in
+  let a = assertEq (head 125) h125 "125 in seven bits" in
+  let b = assertEq (head 126) h126 "126 in sixteen" in
+  let c = assertEq (head 256) h256 "256, RFC 6455's example" in
+  let d = assertEq (head 65535) h65535 "65535 in sixteen" in
+  assertEq (head 65536) h65536 "65536 in sixty-four, RFC 6455's example"
+
+@test fun everyLengthReadsBack () =
+  let (key : #[UInt8]) = #[1, 2, 3, 4] in
+  let back =
+    map
+      (\n ->
+        let f = frame Opcode.Binary True (zeros n) in
+        let wire = encode f key in
+        decode fromClient wire 0 == Decoded.Got f (arrayLen wire))
+      [0, 1, 125, 126, 127, 65535, 65536, 70000]
+  in assertEq back [True, True, True, True, True, True, True, True] "each length"
+
+@test fun maskingTwiceIsNothing () =
+  let (key : #[UInt8]) = #[0xde, 0xad, 0xbe, 0xef] in
+  assertEq (mask key (mask key hello)) hello "an involution"
+
+-- Each bytes short of a frame is `More`, and says how many it needs.
+@test fun aFrameNotYetWhole () =
+  let (wire : #[UInt8]) = #[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58] in
+  let a = assertEq (decode fromClient (bytesSlice wire 0 1) 0) (Decoded.More 2) "one byte" in
+  let b = assertEq (decode fromClient (bytesSlice wire 0 4) 0) (Decoded.More 6) "part of the key" in
+  let (long : #[UInt8]) = #[0x82, 0x7E, 0x01] in
+  let c = assertEq (decode fromServer long 0) (Decoded.More 4) "part of a 16-bit length" in
+  assertEq (decode fromClient (bytesSlice wire 0 9) 0) (Decoded.More 11) "part of the payload"
+
+fun refused (r : Rules) (wire : #[UInt8]) : Int =
+  match decode r wire 0 with
+  | Decoded.Bad code _ -> code
+  | _ -> 0
+
+@test fun whatAFrameMayNotBe () =
+  let a = assertEq (refused fromServer #[0x83, 0x00]) 1002 "opcode 3 is reserved" in
+  let b = assertEq (refused fromServer #[0x8B, 0x00]) 1002 "opcode 0xB is reserved" in
+  let c = assertEq (refused fromServer #[0xC1, 0x00]) 1002 "RSV1, with no extension" in
+  let d = assertEq (refused fromServer #[0x91, 0x00]) 1002 "RSV3" in
+  let e = assertEq (refused fromServer #[0x09, 0x00]) 1002 "a fragmented ping" in
+  let f = assertEq (refused fromServer #[0x89, 0x7E, 0x00, 0x7E]) 1002 "a ping of 126 bytes" in
+  let g = assertEq (refused fromServer #[0x81, 0x80, 1, 2, 3, 4]) 1002 "a server's frame, masked" in
+  let h = assertEq (refused fromClient #[0x81, 0x00]) 1002 "a client's frame, unmasked" in
+  let i =
+    assertEq
+      (refused fromServer #[0x82, 0x7F, 0x80, 0, 0, 0, 0, 0, 0, 0])
+      1002
+      "the 64-bit length's top bit"
+  in
+  let small = Rules { masked = False, maxPayload = 100 } in
+  assertEq (refused small #[0x82, 0x65]) 1009 "101 bytes, where 100 are allowed"
+
+-- A control frame of exactly 125 bytes is fine.
+@test fun aControlFrameAtItsLimit () =
+  let f = frame Opcode.Ping True (zeros 125) in
+  let wire = encode f bytesEmpty in
+  assertEq (decode fromServer wire 0) (Decoded.Got f 127) "125 bytes"

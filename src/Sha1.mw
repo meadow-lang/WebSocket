@@ -1,0 +1,91 @@
+-- SHA-1, by FIPS 180-4: what the opening handshake's `Sec-WebSocket-Accept`
+-- is made with.
+--
+--   bytesToHex (sha1 (stringToBytes "abc"))
+--     -- "a9993e364706816aba3e25717850c26c9cd0d89d"
+--
+-- SHA-1 is broken for collisions, and nothing here should sign or check
+-- anything that matters. RFC 6455 uses it only to show that a server read
+-- the handshake as a WebSocket one, which it still does.
+
+use Std.St as St
+use Std.Collections.Vector as V
+
+fun rotl (x : UInt32) (n : Int) : UInt32 = bitOr (x << n) (x >> (32 - n))
+
+-- The message with its padding: a 1 bit, zeros, and its length in bits as a
+-- big-endian 64-bit number, to a multiple of 64 bytes.
+fun padded (msg : #[UInt8]) : #[UInt8] =
+  let n = arrayLen msg in
+  let total = (n + 8) / 64 * 64 + 64 in
+  runSt (\() ->
+    let buf = St.newArray total (toUInt8 0) in
+    let _ = St.forRange 0 n (\i -> St.set buf i (arrayGet msg i)) in
+    let _ = St.set buf n (toUInt8 0x80) in
+    let bits = n * 8 in
+    let _ = St.forRange 0 8 (\k -> St.set buf (total - 1 - k) (toUInt8 (bits >>> (8 * k)))) in
+    St.freeze buf)
+
+-- `state` after the 64-byte block of `bytes` at `at`.
+fun compress (state : #[UInt32]) (bytes : #[UInt8]) (at : Int) : #[UInt32] =
+  runSt (\() ->
+    let w = St.newArray 80 (toUInt32 0) in
+    let byte = \i -> toUInt32 (arrayGet bytes (at + i)) in
+    let _ =
+      St.forRange 0 16 (\i ->
+        let high = bitOr (byte (4 * i) << 24) (byte (4 * i + 1) << 16) in
+        St.set w i (bitOr high (bitOr (byte (4 * i + 2) << 8) (byte (4 * i + 3)))))
+    in
+    let _ =
+      St.forRange 16 80 (\i ->
+        let x =
+          bitXor
+            (bitXor (St.get w (i - 3)) (St.get w (i - 8)))
+            (bitXor (St.get w (i - 14)) (St.get w (i - 16)))
+        in St.set w i (rotl x 1))
+    in
+    let rec round i a b c d e =
+      if i >= 80 then [a, b, c, d, e]
+      else
+        let f =
+          if i < 20 then bitOr (bitAnd b c) (bitAnd (bitNot b) d)
+          else if i < 40 then bitXor (bitXor b c) d
+          else if i < 60 then bitOr (bitOr (bitAnd b c) (bitAnd b d)) (bitAnd c d)
+          else bitXor (bitXor b c) d
+        in
+        let k =
+          if i < 20 then toUInt32 0x5A827999
+          else if i < 40 then toUInt32 0x6ED9EBA1
+          else if i < 60 then toUInt32 0x8F1BBCDC
+          else toUInt32 0xCA62C1D6
+        in
+        let t = rotl a 5 + f + e + k + St.get w i in
+        round (i + 1) t a (rotl b 30) c d
+    in
+    let s = \k -> arrayGet state k in
+    let out = round 0 (s 0) (s 1) (s 2) (s 3) (s 4) in
+    let result = St.newArray 5 (toUInt32 0) in
+    let _ = St.forRange 0 5 (\k -> St.set result k (s k + V.getOr (toUInt32 0) out k)) in
+    St.freeze result)
+
+def initial : #[UInt32] =
+  #[
+    toUInt32 0x67452301,
+    toUInt32 0xEFCDAB89,
+    toUInt32 0x98BADCFE,
+    toUInt32 0x10325476,
+    toUInt32 0xC3D2E1F0
+  ]
+
+-- The 20-byte SHA-1 digest of `msg`.
+@pub fun sha1 (msg : #[UInt8]) : #[UInt8] =
+  let p = padded msg in
+  let rec go state at = if at >= arrayLen p then state else go (compress state p at) (at + 64) in
+  let state = go initial 0 in
+  runSt (\() ->
+    let out = St.newArray 20 (toUInt8 0) in
+    let _ =
+      St.forRange 0 5 (\k ->
+        let word = arrayGet state k in
+        St.forRange 0 4 (\j -> St.set out (4 * k + j) (toUInt8 (word >> (24 - 8 * j)))))
+    in St.freeze out)

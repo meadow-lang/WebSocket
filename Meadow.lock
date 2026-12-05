@@ -1,0 +1,11 @@
+# Written by meadow. Commit this file: it is what makes a build on
+# another machine the build you tested. Change it with `meadow update`.
+
+version = 1
+
+[[package]]
+name = "Base64"
+source = "git+https://github.com/meadow-lang/Base64?version=0.2.0"
+version = "0.2.0"
+rev = "6a2bb4aaff113e4d2ceec472d6847f601f0a1c90"
+tree = "92849f0e38ebba775c969fa3f95b974d539a31db"

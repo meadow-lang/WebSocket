@@ -1,0 +1,595 @@
+-- A WebSocket connection: opened by a client's handshake or a server's,
+-- then messages each way until one side closes it.
+--
+-- A `Socket` is a value. Receiving reads from the stream and answers a
+-- message together with the socket as it is after it -- what was read past
+-- the message, the pieces of a message that came in fragments, whether a
+-- close was sent -- and the next receive takes that one. Sending changes
+-- nothing about a socket, and answers only whether it went.
+--
+-- What the protocol forbids is refused as RFC 6455 says: the connection is
+-- failed with a close frame of the right code -- 1002 for a broken frame,
+-- 1007 for text that is not UTF-8, 1009 for a message larger than allowed --
+-- and the receive answers `Protocol` with that code and why.
+
+use Std.Net as Net
+use Std.Net (Net, Stream, Listener)
+use Std.Tls as Tls
+use Std.Random (Random, between)
+use Std.Time (Time, monotonic)
+use Std.Thread as Thread
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Maybe as M
+use WebSocket.Frame (Frame, Opcode, Decoded, Rules, encode, decode, maxControl, isControl)
+use WebSocket.Handshake as Hs
+use WebSocket.Handshake (Url, Head, Request)
+use WebSocket.Utf8 as Utf8
+
+-- --- what a connection carries ----------------------------------------------
+
+-- A message, whole: fragments are joined before a receive answers.
+--
+-- A `Ping` has already been answered with its `Pong` when a receive hands it
+-- over, and a `Close` with the closing frame back; both are there to be seen,
+-- and need nothing done.
+@derive(Debug, PartialEq)
+@pub data Message
+  = Text String
+  | Binary #[UInt8]
+  | Ping #[UInt8]
+  | Pong #[UInt8]
+  -- The peer closed the connection, with its code and reason; 1005 where it
+  -- gave no code.
+  | Close Int String
+
+use Message.*
+
+-- What went wrong.
+@derive(Debug, PartialEq)
+@pub data Error
+  -- The stream underneath failed: a refused connection, a reset, TLS.
+  = Io String
+  -- The opening handshake failed: the server did not upgrade, or its answer
+  -- did not check.
+  | Handshake String
+  -- The peer broke the protocol, and the connection was failed with this
+  -- close code: 1002, 1007 or 1009.
+  | Protocol Int String
+  -- The connection is closed, with this code and reason: 1006 where the
+  -- stream ended without a closing handshake.
+  | Closed Int String
+  -- What was asked is not allowed: a URL that is not a WebSocket one, a
+  -- control frame of more than 125 bytes, a close code no endpoint may send.
+  | Invalid String
+
+use Error.*
+
+-- The error as a sentence.
+@pub fun errorMessage (e : Error) : String =
+  match e with
+  | Io why -> "connection failed: ${why}"
+  | Handshake why -> "handshake failed: ${why}"
+  | Protocol code why -> "protocol violation (closed with ${show code}): ${why}"
+  | Closed code why ->
+      if why == "" then "closed (${show code})" else "closed (${show code}): ${why}"
+  | Invalid why -> why
+
+-- Which end of the connection this is: a client masks what it sends, and a
+-- server must be sent only masked frames.
+@derive(Debug, PartialEq)
+@pub data Role = Client | Server
+
+use Role.*
+
+-- How a connection behaves. Start from `defaults` and change what matters:
+--
+--   connectWith { defaults | maxMessage = 1048576, protocols = ["chat"] } url
+@pub record Config = {
+  -- The largest message a receive will put together, in bytes; a larger one
+  -- fails the connection with 1009.
+  maxMessage : Int,
+  -- Split each message sent into frames of at most this many bytes; 0 sends
+  -- each in one frame.
+  fragmentSize : Int,
+  -- The subprotocols a client offers, best first, or a server accepts.
+  protocols : [String],
+  -- More headers for a client's handshake: an `Origin`, an `Authorization`.
+  headers : [(String, String)],
+  -- A PEM file of one more certificate authority to trust for `wss://`,
+  -- beside the usual roots; "" for none.
+  authority : String,
+  -- How long, in milliseconds, the opening handshake may take.
+  handshakeTimeout : Int,
+  -- How long, in milliseconds, `close` waits for the peer's closing frame
+  -- before it lets the stream go.
+  closeTimeout : Int
+}
+
+-- Messages of up to 16 MiB, unfragmented, no subprotocol, ten seconds for
+-- the handshake and one for a close.
+@pub def defaults : Config =
+  Config {
+    maxMessage = 16777216,
+    fragmentSize = 0,
+    protocols = [],
+    headers = [],
+    authority = "",
+    handshakeTimeout = 10000,
+    closeTimeout = 1000
+  }
+
+-- Where a connection is in its closing handshake.
+@derive(Debug, PartialEq)
+data State
+  = Open
+  -- A close was sent, and the peer's is awaited.
+  | Closing
+  -- Over, with the code and reason it ended with.
+  | Done Int String
+
+use State.*
+
+-- An open connection.
+@pub record Socket = {
+  stream : Stream,
+  role : Role,
+  config : Config,
+  -- The subprotocol the server chose, or "".
+  protocol : String,
+  -- What the client asked for: its target and headers. A client's socket
+  -- has its own target here, and the server's answer's headers.
+  request : Request,
+  -- Bytes read and not yet made into frames: `buffer`, then `parts`, which
+  -- are joined only when a frame could be read from them.
+  buffer : #[UInt8],
+  parts : [#[UInt8]],
+  size : Int,
+  -- How many bytes a frame needs before reading one is worth trying.
+  need : Int,
+  -- A message coming in fragments: its opcode, its pieces and their size.
+  partOp : Maybe Opcode,
+  pieces : [#[UInt8]],
+  pieceSize : Int,
+  state : State
+}
+
+-- The subprotocol the server chose, or "" for none.
+@pub fun protocolOf (ws : Socket) : String = ws.protocol
+
+-- What the client asked to connect to: its target, such as "/chat?room=1",
+-- and its handshake's headers.
+@pub fun requestOf (ws : Socket) : Request = ws.request
+
+-- Whether the connection is closed, or closing.
+@pub fun isOpen (ws : Socket) : Bool = ws.state == Open
+
+fun socket
+    (s : Stream)
+    (role : Role)
+    (c : Config)
+    (protocol : String)
+    (request : Request)
+    (rest : #[UInt8])
+    : Socket =
+  Socket {
+    stream = s,
+    role,
+    config = c,
+    protocol,
+    request,
+    buffer = rest,
+    parts = [],
+    size = arrayLen rest,
+    need = 2,
+    partOp = None,
+    pieces = [],
+    pieceSize = 0,
+    state = Open
+  }
+
+-- --- opening ----------------------------------------------------------------
+
+-- A connection to `url`, `ws://` or `wss://`, with the `defaults`.
+@pub fun connect (url : String) : Result Error Socket ! { Net, Random | e } =
+  connectWith defaults url
+
+-- A connection to `url`, by `c`.
+@pub fun connectWith (c : Config) (url : String) : Result Error Socket ! { Net, Random | e } =
+  match Hs.parseUrl url with
+  | Err why -> Err (Invalid why)
+  | Ok (u : Url) ->
+      (match Net.connect u.host u.port with
+       | Err why -> Err (Io why)
+       | Ok plain ->
+           (match (if u.secure then Tls.connectTrusting plain u.host c.authority else Ok plain) with
+            | Err why -> (let x = Net.close plain in Err (Io why))
+            | Ok s ->
+                (match clientHandshake s c u with
+                 | Err e -> (let x = Net.close s in Err e)
+                 | Ok ws -> Ok ws)))
+
+fun clientHandshake (s : Stream) (c : Config) (u : Url)
+    : Result Error Socket ! { Net, Random | e } =
+  let key = Hs.keyOf (randomBytes 16) in
+  let text = Hs.request u key c.protocols c.headers in
+  let t = Net.setTimeout s c.handshakeTimeout in
+  match Net.writeText s text with
+  | Err why -> Err (Io why)
+  | Ok _ ->
+      (match readHead s bytesEmpty 0 with
+       | Err e -> Err e
+       | Ok (head, rest) ->
+           (let h = Hs.parseHead (bytesToString head) in
+            match Hs.checkResponse h key c.protocols with
+            | Err why -> Err (Handshake why)
+            | Ok chosen ->
+                (let t2 = Net.setTimeout s 0 in
+                 Ok
+                   (socket
+                      s
+                      Client
+                      c
+                      chosen
+                      (Request { target = u.target, headers = h.headers })
+                      rest))))
+
+-- The handshake a client sent on `s`, a stream a listener took, answered:
+-- the connection, with the `defaults`.
+@pub fun accept (s : Stream) : Result Error Socket ! { Net | e } = acceptWith defaults s
+
+-- The same, by `c`: the first subprotocol the client offers that
+-- `c.protocols` has is chosen.
+@pub fun acceptWith (c : Config) (s : Stream) : Result Error Socket ! { Net | e } =
+  let t = Net.setTimeout s c.handshakeTimeout in
+  match readHead s bytesEmpty 0 with
+  | Err e -> (let x = Net.close s in Err e)
+  | Ok (head, rest) ->
+      (let h = Hs.parseHead (bytesToString head) in
+       match Hs.checkRequest h with
+       | Err (status, why) ->
+           (let w = Net.writeText s (Hs.refusal status why) in
+            let x = Net.close s in
+            Err (Handshake why))
+       | Ok (req, key) ->
+           (let offered =
+              V.map
+                S.trim
+                (S.split "," (M.unwrapOr "" (Hs.header "Sec-WebSocket-Protocol" h.headers)))
+            in
+            let chosen = V.getOr "" (V.filter (\p -> V.elem p c.protocols) offered) 0 in
+            match Net.writeText s (Hs.response key chosen) with
+            | Err why -> (let x = Net.close s in Err (Io why))
+            | Ok _ -> (let t2 = Net.setTimeout s 0 in Ok (socket s Server c chosen req rest))))
+
+-- Each connection `l` takes, its handshake answered and handed to `handler`
+-- on a thread of its own, until `l` is closed. A handshake that fails is
+-- answered with its refusal and dropped.
+@pub fun serveOn (l : Listener) (c : Config) (handler : Socket -> () ! Eff) : () ! Eff =
+  match Net.accept l with
+  | Err why -> if listenerClosed l then () else serveOn l c handler
+  | Ok (s, _) ->
+      (let t =
+         Thread.spawn (\() ->
+           match acceptWith c s with
+           | Err _ -> ()
+           | Ok ws -> handler ws)
+       in serveOn l c handler)
+
+-- The next connection `l` takes, its handshake answered: the socket, here,
+-- on this thread.
+@pub fun acceptOn (l : Listener) (c : Config) : Result Error Socket ! { Net | e } =
+  match Net.accept l with
+  | Err why -> Err (Io why)
+  | Ok (s, _) -> acceptWith c s
+
+fun listenerClosed (l : Listener) : Bool ! { Net | e } =
+  match Net.port l with | Ok _ -> False | Err _ -> True
+
+-- A head -- a request or status line, and headers -- and the bytes read past
+-- it, which are the first of the frames.
+fun readHead (s : Stream) (have : #[UInt8]) (from : Int)
+    : Result Error (#[UInt8], #[UInt8]) ! { Net | e } =
+  match blankAt have from with
+  | Just i -> Ok (bytesSlice have 0 i, bytesSlice have (i + 4) (arrayLen have))
+  | None ->
+      if arrayLen have > 16384 then Err (Handshake "the head is longer than 16 KiB")
+      else
+        (match Net.read s 4096 with
+         | Err why -> Err (Handshake "reading the head: ${why}")
+         | Ok more ->
+             if arrayLen more == 0 then Err (Handshake "the connection closed during the handshake")
+             else readHead s (bytesConcat have more) (max 0 (arrayLen have - 3)))
+
+fun blankAt (b : #[UInt8]) (i : Int) : Maybe Int =
+  if i + 3 >= arrayLen b then None
+  else if arrayGet b i == toUInt8 13
+    and arrayGet b (i + 1) == toUInt8 10
+    and arrayGet b (i + 2) == toUInt8 13
+    and arrayGet b (i + 3) == toUInt8 10 then Just i
+  else blankAt b (i + 1)
+
+-- `n` random bytes.
+fun randomBytes (n : Int) : #[UInt8] ! { Random | e } =
+  let rec go (acc : #[UInt8]) k =
+    if k >= n then acc else go (bytesPush acc (between 0 256)) (k + 1)
+  in go bytesEmpty 0
+
+-- --- sending ----------------------------------------------------------------
+
+fun writeFrame (ws : Socket) (f : Frame) : Result Error () ! { Net, Random | e } =
+  let key = if ws.role == Client then randomBytes 4 else bytesEmpty in
+  match Net.write ws.stream (encode f key) with
+  | Err why -> Err (Io why)
+  | Ok _ -> Ok ()
+
+-- A data message as frames: one, or as many as `fragmentSize` cuts it into.
+fun writeData (ws : Socket) (op : Opcode) (payload : #[UInt8])
+    : Result Error () ! { Net, Random | e } =
+  let n = arrayLen payload in
+  let size = ws.config.fragmentSize in
+  if size <= 0 or n <= size then writeFrame ws (Frame { fin = True, opcode = op, payload })
+  else
+    let rec go at first =
+      let to = min n (at + size) in
+      let f =
+        Frame {
+          fin = to >= n,
+          opcode = if first then op else Opcode.Continuation,
+          payload = bytesSlice payload at to
+        }
+      in match writeFrame ws f with
+         | Err e -> Err e
+         | Ok _ -> if to >= n then Ok () else go to False
+    in go 0 True
+
+-- `m`, to the peer. A `Close` here starts the closing handshake without
+-- waiting for the peer's answer: `close` is what waits.
+@pub fun send (ws : Socket) (m : Message) : Result Error () ! { Net, Random | e } =
+  match ws.state with
+  | Done code why -> Err (Closed code why)
+  | Closing -> Err (Closed 1000 "a close has been sent")
+  | Open ->
+      (match m with
+       | Text t -> writeData ws Opcode.Text (stringToBytes t)
+       | Binary b -> writeData ws Opcode.Binary b
+       | Ping b -> control ws Opcode.Ping b
+       | Pong b -> control ws Opcode.Pong b
+       | Close code why ->
+           (match closePayload code why with
+            | Err e -> Err e
+            | Ok p -> control ws Opcode.Close p))
+
+fun control (ws : Socket) (op : Opcode) (b : #[UInt8]) : Result Error () ! { Net, Random | e } =
+  if arrayLen b > maxControl then
+    Err (Invalid "a control frame carries at most 125 bytes, not ${show (arrayLen b)}")
+  else writeFrame ws (Frame { fin = True, opcode = op, payload = b })
+
+-- A text message.
+@pub fun sendText (ws : Socket) (t : String) : Result Error () ! { Net, Random | e } =
+  send ws (Text t)
+
+-- A binary message.
+@pub fun sendBinary (ws : Socket) (b : #[UInt8]) : Result Error () ! { Net, Random | e } =
+  send ws (Binary b)
+
+-- A ping, with up to 125 bytes the pong will echo.
+@pub fun ping (ws : Socket) (b : #[UInt8]) : Result Error () ! { Net, Random | e } =
+  send ws (Ping b)
+
+-- Whether an endpoint may send `code` in a close frame: 1000 to 1003, 1007
+-- to 1014, and 3000 to 4999 for libraries and applications.
+@pub fun sendableCode (code : Int) : Bool =
+  (code >= 1000 and code <= 1003)
+    or (code >= 1007 and code <= 1014)
+    or (code >= 3000 and code <= 4999)
+
+-- A close frame's payload: the code, big-endian, then the reason.
+fun closePayload (code : Int) (why : String) : Result Error #[UInt8] =
+  let reason = stringToBytes why in
+  if not (sendableCode code) then
+    Err (Invalid "${show code} is not a close code an endpoint may send")
+  else if arrayLen reason > maxControl - 2 then Err (Invalid "a close reason has at most 123 bytes")
+  else Ok (bytesConcat (bytesPush (bytesPush bytesEmpty (code >> 8)) code) reason)
+
+-- Close the connection, with `code` and `reason`: the closing frame is sent,
+-- the peer's awaited for `closeTimeout`, and the stream let go. What the
+-- peer sends meanwhile is dropped. Closing a closed socket does nothing.
+@pub fun close (ws : Socket) (code : Int) (reason : String)
+    : Result Error () ! { Net, Random, Time | e } =
+  match ws.state with
+  | Done _ _ -> Ok ()
+  | Closing -> (let x = drain ws (clock () + ws.config.closeTimeout) in Ok ())
+  | Open ->
+      (match closePayload code reason with
+       | Err e -> Err e
+       | Ok p ->
+           (match writeFrame ws (Frame { fin = True, opcode = Opcode.Close, payload = p }) with
+            | Err e -> (let x = Net.close ws.stream in Err e)
+            | Ok _ ->
+                (let x = drain { ws | state = Closing } (clock () + ws.config.closeTimeout) in
+                 Ok ())))
+
+-- Read and drop until the peer's close, an error, or `deadline`; then let
+-- the stream go.
+fun drain (ws : Socket) (deadline : Int) : () ! { Net, Random, Time | e } =
+  match next ws deadline with
+  | Ok (Just (Close _ _), _) -> Net.close ws.stream
+  | Ok (Just _, after) -> drain after deadline
+  | Ok (None, _) -> Net.close ws.stream
+  | Err _ -> Net.close ws.stream
+
+-- Let the stream go at once, with no closing handshake: what to do with a
+-- peer that is not answering.
+@pub fun abort (ws : Socket) : () ! { Net | e } = Net.close ws.stream
+
+-- --- receiving --------------------------------------------------------------
+
+-- Milliseconds by the monotonic clock.
+fun clock () : Int ! { Time | e } = monotonic () / 1000000
+
+-- The next message, waiting for as long as it takes, and the socket after
+-- it.
+@pub fun receive (ws : Socket) : Result Error (Message, Socket) ! { Net, Random, Time | e } =
+  match next ws 0 with
+  | Err e -> Err e
+  | Ok (Just m, after) -> Ok (m, after)
+  | Ok (None, after) -> receive after
+
+-- The next message if one comes within `millis` milliseconds, or `None`, and
+-- the socket after: what was read of a message that has not finished
+-- arriving is kept in it, for the next receive.
+@pub fun receiveWithin (millis : Int) (ws : Socket)
+    : Result Error (Maybe Message, Socket) ! { Net, Random, Time | e } =
+  next ws (clock () + max 1 millis)
+
+-- The next message, or `None` at `deadline` (by `clock`; 0 for none).
+fun next (ws : Socket) (deadline : Int)
+    : Result Error (Maybe Message, Socket) ! { Net, Random, Time | e } =
+  match ws.state with
+  | Done code why -> Err (Closed code why)
+  | _ ->
+      (match nextFrame ws deadline with
+       | Err e -> Err e
+       | Ok (None, after) -> Ok (None, after)
+       | Ok (Just f, after) ->
+           (match message after f with
+            | Err e -> Err e
+            | Ok (Just m, later) -> Ok (Just m, later)
+            | Ok (None, later) -> next later deadline))
+
+-- What frame `f` makes: a message, or `None` where it was a fragment of one
+-- still coming.
+fun message (ws : Socket) (f : Frame) : Result Error (Maybe Message, Socket) ! { Net, Random | e } =
+  match f.opcode with
+  | Opcode.Ping ->
+      (let answered =
+         if ws.state == Open then
+           writeFrame ws (Frame { fin = True, opcode = Opcode.Pong, payload = f.payload })
+         else Ok ()
+       in match answered with
+          | Err e -> Err e
+          | Ok _ -> Ok (Just (Ping f.payload), ws))
+  | Opcode.Pong -> Ok (Just (Pong f.payload), ws)
+  | Opcode.Close -> closing ws f.payload
+  | Opcode.Continuation ->
+      (match ws.partOp with
+       | None -> failWith ws 1002 "a continuation frame with no message to continue"
+       | Just op -> piece ws op f)
+  | op ->
+      (match ws.partOp with
+       | Just _ -> failWith ws 1002 "a new message began before the last one ended"
+       | None -> piece ws op f)
+
+-- One more piece of a data message of opcode `op`; the message, where `f`
+-- ends it.
+fun piece (ws : Socket) (op : Opcode) (f : Frame)
+    : Result Error (Maybe Message, Socket) ! { Net, Random | e } =
+  let size = ws.pieceSize + arrayLen f.payload in
+  if size > ws.config.maxMessage then
+    failWith ws 1009 "a message of more than the ${show ws.config.maxMessage} bytes allowed"
+  else if not f.fin then
+    Ok (None, { ws | partOp = Just op, pieces = V.pushBack ws.pieces f.payload, pieceSize = size })
+  else
+    let whole =
+      if V.isEmpty ws.pieces then f.payload else joinAll (V.pushBack ws.pieces f.payload)
+    in
+    let after = { ws | partOp = None, pieces = [], pieceSize = 0 } in
+    if op == Opcode.Text then
+      (if Utf8.valid whole then Ok (Just (Text (bytesToString whole)), after)
+       else failWith after 1007 "a text message that is not UTF-8")
+    else Ok (Just (Binary whole), after)
+
+-- The peer's close frame, of `payload`: answered, if it was not the answer
+-- to one sent, and the stream let go.
+fun closing (ws : Socket) (payload : #[UInt8])
+    : Result Error (Maybe Message, Socket) ! { Net, Random | e } =
+  let n = arrayLen payload in
+  let code =
+    if n >= 2 then toInt (arrayGet payload 0) * 256 + toInt (arrayGet payload 1) else 1005
+  in
+  let reason = if n > 2 then bytesSlice payload 2 n else bytesEmpty in
+  if n == 1 then failWith ws 1002 "a close frame of one byte"
+  else if n >= 2 and not (sendableCode code) then
+    failWith ws 1002 "the close code ${show code} is not one a peer may send"
+  else if not (Utf8.valid reason) then failWith ws 1007 "a close reason that is not UTF-8"
+  else
+    let echoed =
+      if ws.state == Open then
+        writeFrame
+          ws
+          (Frame {
+             fin = True,
+             opcode = Opcode.Close,
+             payload = if n >= 2 then bytesSlice payload 0 2 else bytesEmpty
+           })
+      else Ok ()
+    in
+    let x = Net.close ws.stream in
+    let why = bytesToString reason in
+    Ok (Just (Close code why), { ws | state = Done code why })
+
+-- Fail the connection: a close frame of `code` and `why`, sent as far as it
+-- goes, and the stream let go.
+fun failWith (ws : Socket) (code : Int) (why : String)
+    : Result Error (Maybe Message, Socket) ! { Net, Random | e } =
+  let short = if S.byteLength why > 123 then S.take why 123 else why in
+  let sent =
+    if ws.state == Open then
+      (match closePayload code short with
+       | Ok p -> writeFrame ws (Frame { fin = True, opcode = Opcode.Close, payload = p })
+       | Err e -> Err e)
+    else Ok ()
+  in
+  let x = Net.close ws.stream in
+  Err (Protocol code why)
+
+-- What a peer of this socket's may send.
+fun rulesOf (ws : Socket) : Rules =
+  Rules { masked = ws.role == Server, maxPayload = ws.config.maxMessage }
+
+-- The next frame, or `None` at `deadline`.
+fun nextFrame (ws : Socket) (deadline : Int)
+    : Result Error (Maybe Frame, Socket) ! { Net, Random, Time | e } =
+  if ws.size < ws.need then
+    (match readMore ws deadline with
+     | Err e -> Err e
+     | Ok (False, after) -> Ok (None, after)
+     | Ok (True, after) -> nextFrame after deadline)
+  else
+    let b = if V.isEmpty ws.parts then ws.buffer else joinAll (V.pushFront ws.parts ws.buffer) in
+    let joined = { ws | buffer = b, parts = [] } in
+    match decode (rulesOf joined) b 0 with
+    | Decoded.More need -> nextFrame { joined | need = need } deadline
+    | Decoded.Got f used ->
+        Ok (
+          Just f,
+          { joined | buffer = bytesSlice b used (arrayLen b), size = joined.size - used, need = 2 }
+        )
+    | Decoded.Bad code why ->
+        (match failWith joined code why with
+         | Err e -> Err e
+         | Ok _ -> Err (Protocol code why))
+
+-- One more read into `ws`: `True` with what came, or `False` at `deadline`.
+fun readMore (ws : Socket) (deadline : Int) : Result Error (Bool, Socket) ! { Net, Time | e } =
+  let wait = if deadline <= 0 then 0 else deadline - clock () in
+  if deadline > 0 and wait <= 0 then Ok (False, ws)
+  else
+    let t = Net.setTimeout ws.stream wait in
+    match Net.read ws.stream (min 1048576 (max 65536 (ws.need - ws.size))) with
+    | Err why ->
+        if why == "timed out" then Ok (False, ws) else (let x = Net.close ws.stream in Err (Io why))
+    | Ok more ->
+        if arrayLen more == 0 then
+          (let x = Net.close ws.stream in
+           Err (Closed 1006 "the connection ended without a closing handshake"))
+        else Ok (True, { ws | parts = V.pushBack ws.parts more, size = ws.size + arrayLen more })
+
+-- Byte arrays joined, in order, by halves: each byte is copied once per
+-- level, not once per array after it.
+fun joinAll (xs : [#[UInt8]]) : #[UInt8] =
+  let n = V.len xs in
+  if n == 0 then bytesEmpty
+  else if n == 1 then V.getOr bytesEmpty xs 0
+  else bytesConcat (joinAll (V.take xs (n / 2))) (joinAll (V.drop xs (n / 2)))

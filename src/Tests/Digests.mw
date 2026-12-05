@@ -1,0 +1,39 @@
+-- SHA-1 against FIPS 180-4's examples and the handshake's own.
+
+use Std.Test (assertEq)
+use Std.String as S
+use WebSocket.Sha1 (sha1)
+use WebSocket.Handshake (acceptFor)
+
+fun hex (s : String) : String = bytesToHex (sha1 (stringToBytes s))
+
+@test fun theEmptyMessage () = assertEq (hex "") "da39a3ee5e6b4b0d3255bfef95601890afd80709" "empty"
+
+@test fun abc () = assertEq (hex "abc") "a9993e364706816aba3e25717850c26c9cd0d89d" "abc"
+
+@test fun twoBlocks () =
+  assertEq
+    (hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    "448 bits"
+
+@test fun eightHundredNinetySixBits () =
+  assertEq
+    (hex
+       "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+    "a49b2446a02c645bf419f995b67091253a04a259"
+    "896 bits"
+
+@test fun aMillionAs () =
+  assertEq (hex (S.repeat "a" 1000000)) "34aa973cd4c4daa4f61eeb2bdbad27316534016f" "a million a's"
+
+-- Lengths around a block's edge, where the padding moves to a block of its
+-- own: 55 bytes fit one block, 56 do not.
+@test fun paddingAtTheEdge () =
+  let a = assertEq (hex (S.repeat "a" 55)) "c1c8bbdc22796e28c0e15163d20899b65621d65a" "55" in
+  let b = assertEq (hex (S.repeat "a" 56)) "c2db330f6083854c99d4b5bfb6e8f29f201be699" "56" in
+  assertEq (hex (S.repeat "a" 64)) "0098ba824b5c16427bd7a1122a5a442a25ec644d" "64"
+
+-- RFC 6455 section 1.3's example.
+@test fun theRfcAcceptKey () =
+  assertEq (acceptFor "dGhlIHNhbXBsZSBub25jZQ==") "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" "RFC 6455 1.3"

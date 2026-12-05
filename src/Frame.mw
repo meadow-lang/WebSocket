@@ -1,0 +1,182 @@
+-- Frames, RFC 6455 section 5: what goes on the wire, written and read.
+--
+-- A frame is a header -- whether it ends its message, three reserved bits,
+-- what it carries, whether it is masked, and how long it is -- and then its
+-- payload:
+--
+--    0                   1                   2                   3
+--   +-+-+-+-+-------+-+-------------+-------------------------------+
+--   |F|R|R|R| opcode|M| length (7)  |    extended length (16/64)    |
+--   |I|S|S|S|  (4)  |A|             |                               |
+--   |N|V|V|V|       |S|             |                               |
+--   +-+-+-+-+-------+-+-------------+ - - - - - - - - - - - - - - - +
+--   |  ...extended length, then the masking key (4), if masked      |
+--   +---------------------------------------------------------------+
+--
+-- A length under 126 is the seven bits themselves; 126 says the next two
+-- bytes are the length, and 127 the next eight. A client masks every frame
+-- it sends with a key of four random bytes, XORed over the payload; a server
+-- masks none.
+--
+-- `decode` is pure: it reads a frame from bytes already read, and says when
+-- there are not enough yet, how many it needs. It refuses what the
+-- protocol forbids at the level of one frame, with the close code to fail
+-- the connection with.
+
+use Std.St as St
+
+-- What a frame carries.
+@derive(Debug, PartialEq)
+@pub data Opcode
+  = Continuation
+  | Text
+  | Binary
+  | Close
+  | Ping
+  | Pong
+
+-- The four bits of an opcode.
+@pub fun opcodeBits (o : Opcode) : Int =
+  match o with
+  | Opcode.Continuation -> 0
+  | Opcode.Text -> 1
+  | Opcode.Binary -> 2
+  | Opcode.Close -> 8
+  | Opcode.Ping -> 9
+  | Opcode.Pong -> 10
+
+-- The opcode four bits name, or `None` for one RFC 6455 reserves.
+@pub fun opcodeOf (n : Int) : Maybe Opcode =
+  match n with
+  | 0 -> Just Opcode.Continuation
+  | 1 -> Just Opcode.Text
+  | 2 -> Just Opcode.Binary
+  | 8 -> Just Opcode.Close
+  | 9 -> Just Opcode.Ping
+  | 10 -> Just Opcode.Pong
+  | _ -> None
+
+-- Whether `o` is a control frame's: a close, a ping or a pong.
+@pub fun isControl (o : Opcode) : Bool =
+  match o with
+  | Opcode.Close -> True
+  | Opcode.Ping -> True
+  | Opcode.Pong -> True
+  | _ -> False
+
+-- A frame, its payload unmasked.
+@derive(Debug, PartialEq)
+@pub record Frame = {
+  fin : Bool,
+  opcode : Opcode,
+  payload : #[UInt8]
+}
+
+-- The most a control frame may carry.
+@pub def maxControl : Int = 125
+
+-- --- writing ----------------------------------------------------------------
+
+-- `payload` XORed with `key`, four bytes repeated over it: masking and
+-- unmasking are the same thing.
+@pub fun mask (key : #[UInt8]) (payload : #[UInt8]) : #[UInt8] =
+  let n = arrayLen payload in
+  if n == 0 then payload
+  else
+    runSt (\() ->
+      let out = St.newArray n (toUInt8 0) in
+      let _ =
+        St.forRange 0 n (\i -> St.set out i (bitXor (arrayGet payload i) (arrayGet key (i % 4))))
+      in St.freeze out)
+
+-- `f` on the wire: masked with `key` where `key` has four bytes, unmasked
+-- where it is empty.
+@pub fun encode (f : Frame) (key : #[UInt8]) : #[UInt8] =
+  let n = arrayLen f.payload in
+  let masked = arrayLen key == 4 in
+  let first = bitOr (if f.fin then 0x80 else 0) (opcodeBits f.opcode) in
+  let maskBit = if masked then 0x80 else 0 in
+  let (h : #[UInt8]) = #[] in
+  let h = bytesPush h first in
+  let h =
+    if n < 126 then bytesPush h (bitOr maskBit n)
+    else if n < 65536 then bytesPush (bytesPush (bytesPush h (bitOr maskBit 126)) (n >> 8)) n
+    else let h = bytesPush h (bitOr maskBit 127) in lengthBytes h n 7
+  in if masked then bytesConcat (bytesConcat h key) (mask key f.payload)
+     else bytesConcat h f.payload
+
+-- `n` as eight big-endian bytes after `h`, from byte `k` down.
+fun lengthBytes (h : #[UInt8]) (n : Int) (k : Int) : #[UInt8] =
+  if k < 0 then h else lengthBytes (bytesPush h (n >>> (8 * k))) n (k - 1)
+
+-- --- reading ----------------------------------------------------------------
+
+-- What `decode` made of the bytes it was given.
+@derive(Debug, PartialEq)
+@pub data Decoded
+  -- Not a whole frame yet: at least this many bytes, from where it started,
+  -- are needed.
+  = More Int
+  -- A frame, and where the bytes after it start.
+  | Got Frame Int
+  -- Bytes no frame may be: the close code to fail the connection with, and
+  -- why.
+  | Bad Int String
+
+-- What a peer may send: whether its frames must be masked (a client's) or
+-- must not be (a server's), and the most one frame's payload may be.
+@pub record Rules = {
+  masked : Bool,
+  maxPayload : Int
+}
+
+fun byte (b : #[UInt8]) (i : Int) : Int = toInt (arrayGet b i)
+
+-- The frame in `b` starting at `at`, by `rules`.
+@pub fun decode (rules : Rules) (b : #[UInt8]) (at : Int) : Decoded =
+  let have = arrayLen b - at in
+  if have < 2 then Decoded.More 2
+  else
+    let b0 = byte b at in
+    let b1 = byte b (at + 1) in
+    let fin = bitAnd b0 0x80 != 0 in
+    let rsv = bitAnd b0 0x70 in
+    let masked = bitAnd b1 0x80 != 0 in
+    let len7 = bitAnd b1 0x7F in
+    let lenBytes = if len7 == 126 then 2 else if len7 == 127 then 8 else 0 in
+    let headLen = 2 + lenBytes + (if masked then 4 else 0) in
+    match opcodeOf (bitAnd b0 0x0F) with
+    | None -> Decoded.Bad 1002 "a reserved opcode, ${show (bitAnd b0 0x0F)}"
+    | Just op ->
+        if rsv != 0 then
+          Decoded.Bad 1002 "a reserved bit is set, and no extension says what it means"
+        else if masked != rules.masked then
+          Decoded.Bad
+            1002
+            (if rules.masked then "a client's frame is not masked"
+             else "a server's frame is masked")
+        else if isControl op and not fin then Decoded.Bad 1002 "a control frame is fragmented"
+        else if isControl op and len7 > maxControl then
+          Decoded.Bad 1002 "a control frame is longer than 125 bytes"
+        else if have < headLen then Decoded.More headLen
+        else
+          let len =
+            if len7 == 126 then byte b (at + 2) * 256 + byte b (at + 3)
+            else if len7 == 127 then bigLength b (at + 2) 0 0
+            else len7
+          in if len < 0 then Decoded.Bad 1002 "a 64-bit length with its top bit set"
+             else if len > rules.maxPayload then
+               Decoded.Bad
+                 1009
+                 "a frame of ${show len} bytes, more than the ${show rules.maxPayload} allowed"
+             else if have < headLen + len then Decoded.More (headLen + len)
+             else
+               let start = at + headLen in
+               let raw = bytesSlice b start (start + len) in
+               let payload = if masked then mask (bytesSlice b (start - 4) start) raw else raw in
+               Decoded.Got (Frame { fin, opcode = op, payload }) (start + len)
+
+-- The eight bytes at `i` as a big-endian number: negative where the top bit
+-- is set, which RFC 6455 forbids.
+fun bigLength (b : #[UInt8]) (i : Int) (k : Int) (acc : Int) : Int =
+  if k >= 8 then acc else bigLength b (i + 1) (k + 1) (bitOr (acc << 8) (byte b i))

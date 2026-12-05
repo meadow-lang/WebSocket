@@ -1,0 +1,180 @@
+-- The opening handshake's texts: URLs, the request, and both sides'
+-- checks.
+
+use Std.Test (assertEq, assertTrue)
+use Std.String as S
+use WebSocket.Handshake (
+  Url, Head, Request, parseUrl, request, parseHead, checkResponse, checkRequest, response,
+  acceptFor, hostHeader
+)
+
+@test fun urls () =
+  let a =
+    assertEq
+      (parseUrl "ws://example.com/chat")
+      (Ok (Url { secure = False, host = "example.com", port = 80, target = "/chat" }))
+      "ws"
+  in
+  let b =
+    assertEq
+      (parseUrl "wss://gateway.discord.gg/?v=10&encoding=json")
+      (Ok
+         (Url {
+            secure = True,
+            host = "gateway.discord.gg",
+            port = 443,
+            target = "/?v=10&encoding=json"
+          }))
+      "wss, a query"
+  in
+  let c =
+    assertEq
+      (parseUrl "ws://127.0.0.1:9001")
+      (Ok (Url { secure = False, host = "127.0.0.1", port = 9001, target = "/" }))
+      "a port, no path"
+  in
+  let d =
+    assertEq
+      (parseUrl "wss://host?x=1")
+      (Ok (Url { secure = True, host = "host", port = 443, target = "/?x=1" }))
+      "a query, no path"
+  in
+  let e =
+    assertEq
+      (parseUrl "ws://[::1]:8080/")
+      (Ok (Url { secure = False, host = "::1", port = 8080, target = "/" }))
+      "IPv6"
+  in
+  let f = assertTrue (isErr (parseUrl "http://example.com/")) "not ws" in
+  let g = assertTrue (isErr (parseUrl "ws://example.com/#frag")) "a fragment" in
+  assertTrue (isErr (parseUrl "ws:///x")) "no host"
+
+fun isErr (r : Result String a) : Bool = match r with | Err _ -> True | Ok _ -> False
+
+@test fun theHostHeader () =
+  let a =
+    assertEq
+      (hostHeader (Url { secure = False, host = "h", port = 80, target = "/" }))
+      "h"
+      "the default port"
+  in
+  let b =
+    assertEq
+      (hostHeader (Url { secure = True, host = "h", port = 80, target = "/" }))
+      "h:80"
+      "80, over TLS"
+  in assertEq
+       (hostHeader (Url { secure = False, host = "::1", port = 81, target = "/" }))
+       "[::1]:81"
+       "IPv6"
+
+def url : Url = Url { secure = False, host = "server.example.com", port = 80, target = "/chat" }
+
+def key : String = "dGhlIHNhbXBsZSBub25jZQ=="
+
+@test fun theRequest () =
+  let text = request url key ["chat", "superchat"] [("Origin", "http://example.com")] in
+  let h = parseHead (S.take text (S.byteLength text - 4)) in
+  let a = assertEq h.start "GET /chat HTTP/1.1" "the request line" in
+  let b = assertTrue (S.endsWith "\r\n\r\n" text) "ends with a blank line" in
+  assertEq
+    h.headers
+    [
+      ("Host", "server.example.com"),
+      ("Upgrade", "websocket"),
+      ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", key),
+      ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat"),
+      ("Origin", "http://example.com")
+    ]
+    "the headers"
+
+fun answer (lines : [String]) : Head = parseHead (S.join "\r\n" lines)
+
+def good : [String] =
+  [
+    "HTTP/1.1 101 Switching Protocols",
+    "Upgrade: websocket",
+    "Connection: Upgrade",
+    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+  ]
+
+@test fun aServerAnswerChecked () =
+  let a = assertEq (checkResponse (answer good) key []) (Ok "") "accepted" in
+  let b =
+    assertEq
+      (checkResponse (answer (pushBack good "Sec-WebSocket-Protocol: chat")) key ["chat"])
+      (Ok "chat")
+      "a subprotocol"
+  in
+  let c =
+    assertTrue
+      (isErr (checkResponse (answer (pushBack good "Sec-WebSocket-Protocol: other")) key ["chat"]))
+      "one not offered"
+  in
+  let d =
+    assertTrue
+      (isErr
+         (checkResponse
+            (answer (pushBack good "Sec-WebSocket-Extensions: permessage-deflate"))
+            key
+            []))
+      "an extension"
+  in
+  let e =
+    assertTrue
+      (isErr (checkResponse (answer (set good 3 "Sec-WebSocket-Accept: AAAA")) key []))
+      "the wrong accept"
+  in
+  let f =
+    assertTrue (isErr (checkResponse (answer (set good 0 "HTTP/1.1 200 OK")) key [])) "not 101"
+  in
+  let g =
+    assertTrue (isErr (checkResponse (answer (set good 1 "Upgrade: h2c")) key [])) "not websocket"
+  in assertEq
+       (checkResponse (answer (set good 2 "connection: keep-alive, Upgrade")) key [])
+       (Ok "")
+       "Upgrade among others"
+
+def asked : [String] =
+  [
+    "GET /chat?room=1 HTTP/1.1",
+    "Host: server.example.com",
+    "Upgrade: websocket",
+    "Connection: keep-alive, Upgrade",
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+    "Sec-WebSocket-Version: 13"
+  ]
+
+fun status (r : Result (Int, String) (Request, String)) : Int =
+  match r with | Ok _ -> 101 | Err (s, _) -> s
+
+@test fun aClientRequestChecked () =
+  let a =
+    assertEq
+      (checkRequest (answer asked))
+      (Ok (Request { target = "/chat?room=1", headers = (answer asked).headers }, key))
+      "accepted"
+  in
+  let b =
+    assertEq
+      (status (checkRequest (answer (set asked 5 "Sec-WebSocket-Version: 8"))))
+      426
+      "an old version"
+  in
+  let c =
+    assertEq (status (checkRequest (answer (set asked 0 "POST /chat HTTP/1.1")))) 405 "not a GET"
+  in
+  let d =
+    assertEq
+      (status (checkRequest (answer (set asked 4 "Sec-WebSocket-Key: c2hvcnQ="))))
+      400
+      "a short key"
+  in assertEq (status (checkRequest (answer (set asked 2 "Upgrade: h2c")))) 400 "not websocket"
+
+@test fun theServerAnswer () =
+  assertEq
+    (response key "")
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    "101"

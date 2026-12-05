@@ -1,0 +1,165 @@
+-- A peer that breaks the protocol: a server that writes frames by hand, and
+-- the client failing the connection with the code RFC 6455 names, which the
+-- server then reads in the client's close frame.
+
+use Std.Test (assertEq, assertTrue, failWith)
+use Std.String as S
+use Std.Net as Net
+use Std.Net (Stream)
+use WebSocket.Conn
+use WebSocket.Conn.Message.*
+use WebSocket.Conn.Error.*
+use WebSocket.Frame (Frame, Opcode, Rules, Decoded, encode, decode)
+use WebSocket.Handshake (parseHead, request, checkResponse, parseUrl, Url)
+use WebSocket.Tests.Support (session, rawSession, next, nextMessage, raw)
+
+-- The server writes `wire` and reads the client's answer; the client takes
+-- one message. Both, as the test sees them.
+fun scripted (c : Config) (wire : #[UInt8])
+    : Result String (Result Error Message, Result Error Message) ! Eff =
+  let script = \ws -> let a = raw ws wire in nextMessage ws in
+  let client =
+    \url ->
+      match connectWith c url with
+      | Err e -> Err e
+      | Ok ws -> nextMessage ws
+  in session defaults script client
+
+-- What the client failed with, and the code of the close the server read.
+fun failure (c : Config) (wire : #[UInt8]) : (Int, Int) ! Eff =
+  match scripted c wire with
+  | Err why -> (0 - 1, 0 - 1)
+  | Ok (mine, theirs) ->
+      (
+        (match mine with | Err (Protocol code _) -> code | _ -> 0),
+        (match theirs with | Ok (Close code _) -> code | _ -> 0)
+      )
+
+fun refusedWith (code : Int) (wire : #[UInt8]) (what : String) : () ! Eff =
+  assertEq (failure defaults wire) (code, code) what
+
+fun zeros (n : Int) : #[UInt8] = stringToBytes (S.repeat "\0" n)
+
+@test fun aMaskedServerFrame () =
+  refusedWith 1002 #[0x81, 0x81, 1, 2, 3, 4, 0x60] "masked by a server"
+
+@test fun aReservedOpcode () = refusedWith 1002 #[0x83, 0x00] "opcode 3"
+
+@test fun aReservedBit () = refusedWith 1002 #[0xC1, 0x01, 0x61] "RSV1"
+
+@test fun aFragmentedPing () = refusedWith 1002 #[0x09, 0x00] "a ping without FIN"
+
+@test fun aLongPing () =
+  refusedWith 1002 (bytesConcat #[0x89, 0x7E, 0x00, 0x7E] (zeros 126)) "a 126-byte ping"
+
+@test fun aContinuationOfNothing () = refusedWith 1002 #[0x80, 0x01, 0x61] "a continuation first"
+
+@test fun aMessageInsideAMessage () =
+  refusedWith 1002 #[0x01, 0x01, 0x61, 0x81, 0x01, 0x62] "a new text before the first ended"
+
+@test fun textThatIsNotUtf8 () = refusedWith 1007 #[0x81, 0x02, 0xC0, 0x80] "an overlong NUL"
+
+@test fun textThatIsNotUtf8AcrossFragments () =
+  -- Each fragment is fine alone in that it is half a character; together
+  -- they are a surrogate.
+  refusedWith 1007 #[0x01, 0x01, 0xED, 0x80, 0x02, 0xA0, 0x80] "a surrogate, in two pieces"
+
+@test fun aCloseReasonThatIsNotUtf8 () =
+  refusedWith 1007 #[0x88, 0x03, 0x03, 0xE8, 0xFF] "a reason of 0xFF"
+
+@test fun aCloseOfOneByte () = refusedWith 1002 #[0x88, 0x01, 0x03] "one byte"
+
+@test fun aCloseCodeNoPeerSends () =
+  let a = refusedWith 1002 #[0x88, 0x02, 0x03, 0xED] "1005 on the wire" in
+  let b = refusedWith 1002 #[0x88, 0x02, 0x03, 0xE7] "999" in
+  refusedWith 1002 #[0x88, 0x02, 0x07, 0xD0] "2000"
+
+-- More than `maxMessage`, in one frame and across several.
+@test fun aMessageTooLarge () =
+  let small = { defaults | maxMessage = 1000 } in
+  let one = bytesConcat #[0x82, 0x7E, 0x07, 0xD0] (zeros 2000) in
+  let frag = bytesConcat #[0x02, 0x7E, 0x01, 0x90] (zeros 400) in
+  let cont = bytesConcat #[0x00, 0x7E, 0x01, 0x90] (zeros 400) in
+  let a = assertEq (failure small one) (1009, 1009) "one frame" in
+  assertEq (failure small (bytesConcat (bytesConcat frag cont) cont)) (1009, 1009) "three fragments"
+
+-- A message of exactly `maxMessage` bytes is fine.
+@test fun aMessageAtTheLimit () =
+  let small = { defaults | maxMessage = 1000 } in
+  match scripted small (bytesConcat #[0x82, 0x7E, 0x03, 0xE8] (zeros 1000)) with
+  | Err why -> failWith why
+  | Ok (mine, _) -> assertEq mine (Ok (Binary (zeros 1000))) "1000 bytes"
+
+-- A ping between the fragments of a text is answered, and the text comes
+-- whole after it.
+@test fun aPingBetweenFragments () =
+  let (wire : #[UInt8]) =
+    #[0x01, 0x03, 0x48, 0x65, 0x6c, 0x89, 0x01, 0x21, 0x80, 0x02, 0x6c, 0x6f]
+  in
+  let script = \ws -> let a = raw ws wire in nextMessage ws in
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> (Err e, Err e)
+      | Ok ws ->
+          (match next ws with
+           | Err e -> (Err e, Err e)
+           | Ok (first, after) -> (Ok first, nextMessage after))
+  in match session defaults script client with
+     | Err why -> failWith why
+     | Ok ((first, second), answered) ->
+         (let a = assertEq first (Ok (Ping (stringToBytes "!"))) "the ping first" in
+          let b = assertEq second (Ok (Text "Hello")) "then the text" in
+          assertEq answered (Ok (Pong (stringToBytes "!"))) "the pong went")
+
+-- A stream that ends with no closing handshake.
+@test fun anAbruptEnd () =
+  let script = \ws -> abort ws in
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> Err e
+      | Ok ws -> nextMessage ws
+  in match session defaults script client with
+     | Err why -> failWith why
+     | Ok (mine, _) ->
+         assertTrue (match mine with | Err (Closed 1006 _) -> True | _ -> False) "1006"
+
+-- The server's side: a client whose frames are not masked.
+@test fun anUnmaskedClientFrame () =
+  let client =
+    \url ->
+      match parseUrl url with
+      | Err why -> 0
+      | Ok (u : Url) ->
+          (match Net.connect u.host u.port with
+           | Err why -> 0
+           | Ok s ->
+               (let w = Net.writeText s (request u "dGhlIHNhbXBsZSBub25jZQ==" [] []) in
+                let head = Net.read s 4096 in
+                let x = Net.write s #[0x81, 0x01, 0x61] in
+                closeCode s bytesEmpty))
+  in
+  let script = \ws -> nextMessage ws in
+  match session defaults script client with
+  | Err why -> failWith why
+  | Ok (code, theirs) ->
+      (let a = assertEq code 1002 "the server's close" in
+       assertTrue
+         (match theirs with
+          | Err (Protocol 1002 _) -> True
+          | _ -> False)
+         "the server's error")
+
+-- The code of the first close frame on `s`, unmasked, as a server sends it.
+fun closeCode (s : Stream) (have : #[UInt8]) : Int ! Eff =
+  match decode (Rules { masked = False, maxPayload = 1000 }) have 0 with
+  | Decoded.Got f used ->
+      if f.opcode == Opcode.Close then
+        toInt (arrayGet f.payload 0) * 256 + toInt (arrayGet f.payload 1)
+      else closeCode s (bytesSlice have used (arrayLen have))
+  | Decoded.Bad _ _ -> 0 - 1
+  | Decoded.More _ ->
+      (match Net.read s 4096 with
+       | Ok more -> if arrayLen more == 0 then 0 else closeCode s (bytesConcat have more)
+       | Err _ -> 0)

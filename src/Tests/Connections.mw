@@ -1,0 +1,283 @@
+-- Connections that keep the rules: a client and this package's server on
+-- 127.0.0.1, both ways.
+
+use Std.Test (assertEq, assertTrue, failWith)
+use Std.String as S
+use Std.Time (sleep)
+use Std.Net as Net
+use Std.Tls as Tls
+use WebSocket.Conn
+use WebSocket.Conn.Message.*
+use WebSocket.Conn.Error.*
+use WebSocket.Handshake (Request, header)
+use WebSocket.Frame (Frame, Opcode, encode)
+use WebSocket.Tests.Support (session, rawSession, next, nextMessage, raw)
+
+-- Everything a client sends, sent back, until it closes: then the close it
+-- sent.
+fun echo (ws : Socket) : Message ! Eff =
+  match next ws with
+  | Err e -> Close 0 (errorMessage e)
+  | Ok (Close code why, _) -> Close code why
+  | Ok (Text t, after) -> (let s = sendText after t in echo after)
+  | Ok (Binary b, after) -> (let s = sendBinary after b in echo after)
+  | Ok (_, after) -> echo after
+
+fun noise (n : Int) : #[UInt8] = stringToBytes (S.repeat "0123456789abcdef" (n / 16))
+
+-- Each message sent, and what came back.
+fun roundTrips (c : Config) (url : String) : [Result Error Message] ! Eff =
+  match connectWith c url with
+  | Err e -> [Err e]
+  | Ok ws ->
+      (let sent =
+         [Text "hello", Text "κόσμε", Binary #[0, 1, 2, 255], Text "", Binary (noise 70000)]
+       in
+       let back = map (\m -> let s = send ws m in nextMessage ws) sent in
+       let c = close ws 1000 "done" in
+       back)
+
+def expected : [Result Error Message] =
+  [
+    Ok (Text "hello"),
+    Ok (Text "κόσμε"),
+    Ok (Binary #[0, 1, 2, 255]),
+    Ok (Text ""),
+    Ok (Binary (noise 70000))
+  ]
+
+@test fun messagesGoBothWays () =
+  match session defaults echo (roundTrips defaults) with
+  | Err why -> failWith why
+  | Ok (back, closed) ->
+      (let a = assertEq back expected "each echoed" in
+       assertEq closed (Close 1000 "done") "the server saw the close")
+
+-- With both ends cutting messages into small frames, each is put back
+-- together whole.
+@test fun fragmentsAreJoined () =
+  let small = { defaults | fragmentSize = 7 } in
+  match session { defaults | fragmentSize = 1000 } echo (roundTrips small) with
+  | Err why -> failWith why
+  | Ok (back, closed) -> assertEq back expected "each echoed, in pieces"
+
+@test fun aPingIsAnsweredWithAPong () =
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> Err e
+      | Ok ws ->
+          (let p = ping ws (stringToBytes "are you there") in
+           let m = nextMessage ws in
+           let c = close ws 1000 "" in
+           m)
+  in match session defaults echo client with
+     | Err why -> failWith why
+     | Ok (got, _) -> assertEq got (Ok (Pong (stringToBytes "are you there"))) "the pong"
+
+-- The server pings, the client answers by itself, and hands the ping over.
+@test fun aClientAnswersAPing () =
+  let script =
+    \ws ->
+      let p = ping ws (stringToBytes "ping!") in
+      let m = nextMessage ws in
+      let c = close ws 1000 "" in
+      m
+  in
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> Err e
+      | Ok ws ->
+          (match next ws with
+           | Err e -> Err e
+           | Ok (m, after) -> (let r = next after in Ok m))
+  in match session defaults script client with
+     | Err why -> failWith why
+     | Ok (mine, theirs) ->
+         (let a = assertEq mine (Ok (Ping (stringToBytes "ping!"))) "the client saw the ping" in
+          assertEq theirs (Ok (Pong (stringToBytes "ping!"))) "and answered it")
+
+-- A server that closes: the client sees its code and reason, and after that
+-- the socket is closed for receiving and sending.
+@test fun theServerCloses () =
+  let script = \ws -> close ws 1001 "going away" in
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> (Err e, Err e, Err e)
+      | Ok ws ->
+          (match next ws with
+           | Err e -> (Err e, Err e, Err e)
+           | Ok (m, after) -> (Ok m, nextMessage after, send after (Text "too late")))
+  in match session defaults script client with
+     | Err why -> failWith why
+     | Ok ((m, again, sent), closed) ->
+         (let a = assertEq m (Ok (Close 1001 "going away")) "the close" in
+          let b = assertEq again (Err (Closed 1001 "going away")) "nothing after it" in
+          let c = assertEq sent (Err (Closed 1001 "going away")) "nor sent" in
+          assertEq closed (Ok ()) "the server's close was answered")
+
+@test fun aSubprotocolIsChosen () =
+  let client =
+    \url ->
+      match connectWith { defaults | protocols = ["v2", "v1"] } url with
+      | Err e -> Err e
+      | Ok ws -> (let c = close ws 1000 "" in Ok (protocolOf ws))
+  in
+  let script = \ws -> (let m = next ws in protocolOf ws) in
+  match session { defaults | protocols = ["v1"] } script client with
+  | Err why -> failWith why
+  | Ok (mine, theirs) ->
+      (let a = assertEq mine (Ok "v1") "the client's" in assertEq theirs "v1" "the server's")
+
+-- What a client asked for reaches the server: its target and headers.
+@test fun theRequestReachesTheServer () =
+  let client =
+    \url ->
+      match connectWith { defaults | headers = [("X-Token", "abc")] } (url ++ "?room=1") with
+      | Err e -> Err e
+      | Ok ws -> (let c = close ws 1000 "" in Ok ())
+  in
+  let script =
+    \ws ->
+      let m = next ws in
+      let (r : Request) = requestOf ws in
+      (r.target, header "x-token" r.headers)
+  in match session defaults script client with
+     | Err why -> failWith why
+     | Ok (_, seen) -> assertEq seen ("/test?room=1", Just "abc") "target and header"
+
+-- A wait that runs out answers `None`, and keeps what it read: a frame cut
+-- in two and sent with a pause comes whole.
+@test fun aWaitThatRunsOutKeepsWhatItRead () =
+  let wire =
+    encode
+      (Frame { fin = True, opcode = Opcode.Text, payload = stringToBytes "patience" })
+      bytesEmpty
+  in
+  let script =
+    \ws ->
+      let a = raw ws (bytesSlice wire 0 5) in
+      let b = sleep 400 in
+      let c = raw ws (bytesSlice wire 5 (arrayLen wire)) in
+      nextMessage ws
+  in
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> (Err e, Err e)
+      | Ok ws ->
+          (match receiveWithin 100 ws with
+           | Err e -> (Err e, Err e)
+           | Ok (early, after) ->
+               (let later = nextMessage after in
+                let c = close after 1000 "" in
+                (Ok early, later)))
+  in match session defaults script client with
+     | Err why -> failWith why
+     | Ok ((early, later), _) ->
+         (let a = assertEq early (Ok None) "nothing yet" in
+          assertEq later (Ok (Text "patience")) "then the whole of it")
+
+-- Asking to send what no endpoint may.
+@test fun whatACallerMayNotSend () =
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> [Err e]
+      | Ok ws ->
+          (let big = ping ws (noise 128) in
+           let code = close ws 1005 "" in
+           let long = close ws 1000 (S.repeat "x" 124) in
+           let c = close ws 1000 "" in
+           [big, code, long])
+  in match session defaults echo client with
+     | Err why -> failWith why
+     | Ok (results, _) ->
+         assertEq
+           (map (\r -> match r with | Err (Invalid _) -> True | _ -> False) results)
+           [True, True, True]
+           "each refused"
+
+-- A server that does not upgrade.
+@test fun aRefusedHandshake () =
+  let script =
+    \s ->
+      let r = Net.read s 4096 in
+      Net.writeText s "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+  in match rawSession script connect with
+     | Err why -> failWith why
+     | Ok (Err (Handshake why), _) -> assertTrue (S.contains "101" why) "says why"
+     | Ok (other, _) -> failWith "expected a handshake error"
+
+-- A server's answer with the wrong accept key.
+@test fun aWrongAcceptKey () =
+  let script =
+    \s ->
+      let r = Net.read s 4096 in
+      Net.writeText
+        s
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+  in match rawSession script connect with
+     | Err why -> failWith why
+     | Ok (Err (Handshake why), _) -> assertTrue (S.contains "Accept" why) "says why"
+     | Ok (other, _) -> failWith "expected a handshake error"
+
+-- A client of an old version is told which one is spoken.
+@test fun aServerRefusesAnOldVersion () =
+  let client =
+    \url ->
+      match Net.connect "127.0.0.1" (portOf url) with
+      | Err why -> why
+      | Ok s ->
+          (let w =
+             Net.writeText
+               s
+               "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+           in match Net.readText s 4096 with | Ok t -> t | Err why -> why)
+  in match rawSession (\s -> acceptWith defaults s) client with
+     | Err why -> failWith why
+     | Ok (answer, refused) ->
+         (let a = assertTrue (S.startsWith "HTTP/1.1 426" answer) "426" in
+          let b = assertTrue (S.contains "Sec-WebSocket-Version: 13" answer) "says which" in
+          assertTrue
+            (match refused with | Err (Handshake _) -> True | _ -> False)
+            "the server's error")
+
+-- The port of a URL the tests make, `ws://127.0.0.1:PORT/test`.
+fun portOf (url : String) : Int =
+  let rest = S.drop url 15 in
+  match S.indexOf "/" rest with
+  | Just i -> (match S.toInt (S.take rest i) with | Just p -> p | None -> 0)
+  | None -> 0
+
+-- `wss://`: the same messages over TLS, the server's certificate made by
+-- `tests/tls/ca.pem`, an authority made for these tests and trusted for
+-- them alone. Its key and the server's are in the repository on purpose:
+-- they guard nothing.
+@test fun overTls () =
+  let script =
+    \s ->
+      match Tls.accept s "tests/tls/server.pem" "tests/tls/server.key" with
+      | Err why -> Close 0 why
+      | Ok t ->
+          (match acceptWith defaults t with
+           | Err e -> Close 0 (errorMessage e)
+           | Ok ws -> echo ws)
+  in
+  let client =
+    \url -> roundTrips { defaults | authority = "tests/tls/ca.pem" } ("wss" ++ S.drop url 2)
+  in match rawSession script client with
+     | Err why -> failWith why
+     | Ok (back, closed) ->
+         (let a = assertEq back expected "each echoed" in
+          assertEq closed (Close 1000 "done") "the server saw the close")
+
+-- A certificate no trusted authority made is refused before any handshake.
+@test fun anUntrustedCertificate () =
+  let script = \s -> Tls.accept s "tests/tls/server.pem" "tests/tls/server.key" in
+  let client = \url -> connect ("wss" ++ S.drop url 2) in
+  match rawSession script client with
+  | Err why -> failWith why
+  | Ok (mine, _) -> assertTrue (match mine with | Err (Io _) -> True | _ -> False) "refused"
