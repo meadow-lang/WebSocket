@@ -75,6 +75,14 @@ use Error.*
       if why == "" then "closed (${show code})" else "closed (${show code}): ${why}"
   | Invalid why -> why
 
+-- The close code an error stands for: the one the connection was failed or
+-- closed with, and 1006 -- closed abnormally -- for the rest.
+@pub fun closeCode (e : Error) : Int =
+  match e with
+  | Protocol code _ -> code
+  | Closed code _ -> code
+  | _ -> 1006
+
 -- Which end of the connection this is: a client masks what it sends, and a
 -- server must be sent only masked frames.
 @derive(Debug, PartialEq)

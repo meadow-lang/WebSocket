@@ -43,6 +43,7 @@ mod Tests
 
 @pub use WebSocket.Conn
 @pub use WebSocket.Conn.Message.*
+@pub use WebSocket.Conn.Error.*
 @pub use WebSocket.Sha1 (sha1)
 @pub use WebSocket.Utf8 (valid)
 @pub use WebSocket.Handshake (Request, Url, parseUrl, acceptFor)

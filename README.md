@@ -47,6 +47,12 @@ failed with a close frame of the right code, and the call answers
 | a text message, or a close reason, that is not UTF-8 | 1007 |
 | a message larger than `maxMessage` (16 MiB unless set) | 1009 |
 
+A failure is an `Error`: `Io` for the stream underneath, `Handshake`,
+`Protocol code why`, `Closed code why` for a connection that has ended
+(`1006` where it ended with no closing handshake), and `Invalid` for what
+cannot be sent. `errorMessage` says it in words and `closeCode` gives its
+code; `use WebSocket.Error.*` to match on it.
+
 Lengths in 7, 16 and 64 bits are read and written. A client masks every frame
 with four bytes from `Std.Random`. A stream that ends with no closing
 handshake is `Closed 1006`.
