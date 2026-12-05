@@ -146,3 +146,48 @@ def good : String =
   let post = answerTo ("POST" ++ S.drop good 3 ++ "\r\n") in
   let g = assertTrue (S.startsWith "HTTP/1.1 405 Method Not Allowed" post) "405" in
   assertTrue (S.contains "Allow: GET" post) "saying what is"
+
+-- A server that takes the connection and never answers TLS's ClientHello:
+-- the handshake's timeout covers TLS too.
+@test fun aSilentTlsServerTimesOut () =
+  let script = \s -> Time.sleep 3000 in
+  let client =
+    \url ->
+      Time.timed (\() -> connectWith { defaults | handshakeTimeout = 800 } ("wss" ++ S.drop url 2))
+  in match rawSession script client with
+     | Err why -> failWith why
+     | Ok ((r, took), _) ->
+         (let a =
+            assertTrue
+              (match r with
+               | Err (Io _) -> True
+               | Err (Handshake _) -> True
+               | _ -> False)
+              "it failed"
+          in assertTrue (took < 2500000000) "within about the time it was given")
+
+@test fun aServerReadsOnlyTokenNamesAndCleanLines () =
+  let a =
+    assertTrue
+      (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X-A: 1\nX-B: 2\r\n\r\n")))
+      "a bare LF"
+  in
+  let b =
+    assertTrue
+      (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "Origin : x\r\n\r\n")))
+      "a space before the colon"
+  in
+  let c =
+    assertTrue
+      (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X Y: z\r\n\r\n")))
+      "a space in the name"
+  in assertTrue
+       (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X-A: 1\x7F\r\n\r\n")))
+       "DEL in a value"
+
+-- A head longer than a server reads is told so, with 431.
+@test fun anOverLongHeadIs431 () =
+  let answer = answerTo (good ++ "X-Long: " ++ S.repeat "a" 20000 ++ "\r\n\r\n") in
+  assertTrue
+    (S.startsWith "HTTP/1.1 431 Request Header Fields Too Large" answer)
+    "431: ${S.take answer 40}"

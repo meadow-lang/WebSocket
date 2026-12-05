@@ -177,27 +177,44 @@ fun headLines (headers : [(String, String)]) : String =
   headers : [(String, String)]
 }
 
--- The head's text taken apart: lines split at `\r\n`, each header at its
--- first colon.
 -- Why a request's head is not one a server should read, if it is not:
--- a bare CR, a NUL, a header line with no colon, or one folded onto the
--- line before (obs-fold, which RFC 9110 has a server refuse).
+-- a bare CR or LF, a NUL, a line folded onto the one before (obs-fold,
+-- which RFC 9110 has a server refuse), a line with no colon, a name that is
+-- not a token (`Host :`, `X Y:`), or a value with a control character in it.
 @pub fun strictHead (text : String) : Maybe String =
-  let lines = V.drop (S.split "\r\n" text) 1 in
-  if S.contains "\r" (S.join "" (S.split "\r\n" text)) then Just "a bare CR"
+  let all = S.split "\r\n" text in
+  let lines = V.drop all 1 in
+  if V.any (\l -> S.contains "\r" l) all then Just "a bare CR"
+  else if V.any (\l -> S.contains "\n" l) all then Just "a bare LF"
   else if S.contains "\0" text then Just "a NUL"
   else if V.any (\l -> S.startsWith " " l or S.startsWith "\t" l) lines then
     Just "a folded header line"
-  else if V.any (\l -> M.isNone (S.indexOf ":" l)) lines then Just "a header line with no colon"
-  else None
+  else
+    V.foldl
+      (\found l ->
+        match found with
+        | Just why -> Just why
+        | None ->
+            (match S.indexOf ":" l with
+             | None -> Just "a header line with no colon"
+             | Just i ->
+                 if not (isToken (S.take l i)) then Just "a header name that is not a token"
+                 else if not (isHeaderValue (S.drop l (i + 1))) then
+                   Just "a control character in a header"
+                 else None))
+      None
+      lines
 
+-- The head's text taken apart: lines split at `\r\n`, each header at its
+-- first colon, its name as it is and its value without the spaces around
+-- it.
 @pub fun parseHead (text : String) : Head =
   let lines = S.split "\r\n" text in
   let headers =
     V.concatMap
       (\l ->
         match S.indexOf ":" l with
-        | Just i -> [(S.trim (S.take l i), S.trim (S.drop l (i + 1)))]
+        | Just i -> [(S.take l i, S.trim (S.drop l (i + 1)))]
         | None -> [])
       (V.drop lines 1)
   in Head { start = V.getOr "" lines 0, headers }
@@ -277,6 +294,7 @@ fun keyIsNonce (key : String) : Bool =
   let phrase =
     if status == 405 then "Method Not Allowed"
     else if status == 426 then "Upgrade Required"
+    else if status == 431 then "Request Header Fields Too Large"
     else "Bad Request"
   in
   let extra =

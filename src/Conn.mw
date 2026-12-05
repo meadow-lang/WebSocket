@@ -227,23 +227,27 @@ fun socket
        | Just why -> Err (Invalid why)
        | None -> open u c)
 
+-- The connection, opened by `deadline`: TLS's handshake as well as
+-- WebSocket's is held to `handshakeTimeout`, so a server that takes the
+-- connection and says nothing cannot hold a client for ever.
 fun open (u : Url) (c : Config) : Result Error Socket ! { Net, Random, Time | e } =
   (match Net.connect u.host u.port with
    | Err why -> Err (Io why)
    | Ok plain ->
-       (match (if u.secure then Tls.connectTrusting plain u.host c.authority else Ok plain) with
+       (let deadline = clock () + max 1 c.handshakeTimeout in
+        let t = Net.setTimeout plain (max 1 c.handshakeTimeout) in
+        match (if u.secure then Tls.connectTrusting plain u.host c.authority else Ok plain) with
         | Err why -> (let x = Net.close plain in Err (Io why))
         | Ok s ->
-            (match clientHandshake s c u with
+            (match clientHandshake s c u deadline with
              | Err e -> (let x = Net.close s in Err e)
              | Ok ws -> Ok ws)))
 
-fun clientHandshake (s : Stream) (c : Config) (u : Url)
+fun clientHandshake (s : Stream) (c : Config) (u : Url) (deadline : Int)
     : Result Error Socket ! { Net, Random, Time | e } =
-  let deadline = clock () + max 1 c.handshakeTimeout in
   let key = Hs.keyOf (randomBytes 16) in
   let text = Hs.request u key c.protocols c.headers in
-  let t = Net.setTimeout s (max 1 c.handshakeTimeout) in
+  let t = Net.setTimeout s (max 1 (deadline - clock ())) in
   match Net.writeText s text with
   | Err why -> Err (Io why)
   | Ok _ ->
@@ -273,7 +277,10 @@ fun clientHandshake (s : Stream) (c : Config) (u : Url)
 @pub fun acceptWith (c : Config) (s : Stream) : Result Error Socket ! { Net, Time | e } =
   let deadline = clock () + max 1 c.handshakeTimeout in
   match readHead s bytesEmpty 0 deadline with
-  | Err e -> (let x = Net.close s in Err e)
+  | Err e ->
+      (let w = if e == Handshake tooLong then Net.writeText s (Hs.refusal 431 tooLong) else Ok () in
+       let x = Net.close s in
+       Err e)
   | Ok (head, rest) ->
       (let text = bytesToString head in
        let h = Hs.parseHead text in
@@ -323,8 +330,10 @@ fun clientHandshake (s : Stream) (c : Config) (u : Url)
 fun listenerClosed (l : Listener) : Bool ! { Net | e } =
   match Net.port l with | Ok _ -> False | Err _ -> True
 
--- The most a head may be.
+-- The most a head may be, and what one longer is told: 431, as a server.
 def maxHead : Int = 16384
+
+def tooLong : String = "the head is longer than 16 KiB"
 
 -- A head -- a request or status line, and headers -- and the bytes read past
 -- it, which are the first of the frames; by `deadline`, and at most
@@ -335,7 +344,7 @@ fun readHead (s : Stream) (have : #[UInt8]) (from : Int) (deadline : Int)
   | Just i -> Ok (bytesSlice have 0 i, bytesSlice have (i + 4) (arrayLen have))
   | None ->
       let wait = deadline - clock () in
-      if arrayLen have >= maxHead then Err (Handshake "the head is longer than 16 KiB")
+      if arrayLen have >= maxHead then Err (Handshake tooLong)
       else if wait <= 0 then Err (Handshake "the handshake took too long")
       else
         (let t = Net.setTimeout s wait in

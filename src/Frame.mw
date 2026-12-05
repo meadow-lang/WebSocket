@@ -77,8 +77,6 @@ use Std.St as St
 
 -- --- writing ----------------------------------------------------------------
 
--- `payload` XORed with `key`, four bytes repeated over it: masking and
--- unmasking are the same thing.
 -- The `n` bytes of `b` from `at`, unmasked with `key`: read in place, and
 -- copied once.
 fun unmaskAt (key : #[UInt8]) (b : #[UInt8]) (at : Int) (n : Int) : #[UInt8] =
@@ -90,6 +88,8 @@ fun unmaskAt (key : #[UInt8]) (b : #[UInt8]) (at : Int) (n : Int) : #[UInt8] =
         St.forRange 0 n (\i -> St.set out i (bitXor (arrayGet b (at + i)) (arrayGet key (i % 4))))
       in St.freeze out)
 
+-- `payload` XORed with `key`, four bytes repeated over it: masking and
+-- unmasking are the same thing.
 @pub fun mask (key : #[UInt8]) (payload : #[UInt8]) : #[UInt8] =
   let n = arrayLen payload in
   if n == 0 then payload
