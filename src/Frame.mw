@@ -90,24 +90,30 @@ use Std.St as St
       in St.freeze out)
 
 -- `f` on the wire: masked with `key` where `key` has four bytes, unmasked
--- where it is empty.
+-- where it is empty. Written into one array, each byte once.
 @pub fun encode (f : Frame) (key : #[UInt8]) : #[UInt8] =
   let n = arrayLen f.payload in
   let masked = arrayLen key == 4 in
-  let first = bitOr (if f.fin then 0x80 else 0) (opcodeBits f.opcode) in
   let maskBit = if masked then 0x80 else 0 in
-  let (h : #[UInt8]) = #[] in
-  let h = bytesPush h first in
-  let h =
-    if n < 126 then bytesPush h (bitOr maskBit n)
-    else if n < 65536 then bytesPush (bytesPush (bytesPush h (bitOr maskBit 126)) (n >> 8)) n
-    else let h = bytesPush h (bitOr maskBit 127) in lengthBytes h n 7
-  in if masked then bytesConcat (bytesConcat h key) (mask key f.payload)
-     else bytesConcat h f.payload
-
--- `n` as eight big-endian bytes after `h`, from byte `k` down.
-fun lengthBytes (h : #[UInt8]) (n : Int) (k : Int) : #[UInt8] =
-  if k < 0 then h else lengthBytes (bytesPush h (n >>> (8 * k))) n (k - 1)
+  let lenBytes = if n < 126 then 0 else if n < 65536 then 2 else 8 in
+  let start = 2 + lenBytes + (if masked then 4 else 0) in
+  runSt (\() ->
+    let out = St.newArray (start + n) (toUInt8 0) in
+    let _ = St.set out 0 (toUInt8 (bitOr (if f.fin then 0x80 else 0) (opcodeBits f.opcode))) in
+    let seven = if lenBytes == 0 then n else if lenBytes == 2 then 126 else 127 in
+    let _ = St.set out 1 (toUInt8 (bitOr maskBit seven)) in
+    let _ =
+      St.forRange 0 lenBytes (\k -> St.set out (2 + k) (toUInt8 (n >>> (8 * (lenBytes - 1 - k)))))
+    in
+    let _ =
+      if masked then St.forRange 0 4 (\k -> St.set out (2 + lenBytes + k) (arrayGet key k)) else ()
+    in
+    let _ =
+      if masked then
+        St.forRange 0 n (\i ->
+          St.set out (start + i) (bitXor (arrayGet f.payload i) (arrayGet key (i % 4))))
+      else St.forRange 0 n (\i -> St.set out (start + i) (arrayGet f.payload i))
+    in St.freeze out)
 
 -- --- reading ----------------------------------------------------------------
 
