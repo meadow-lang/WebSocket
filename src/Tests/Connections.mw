@@ -56,7 +56,7 @@ def expected : [Result Error Message] =
 -- With both ends cutting messages into small frames, each is put back
 -- together whole.
 @test fun fragmentsAreJoined () =
-  let small = { defaults | fragmentSize = 7 } in
+  let small = { defaults | fragmentSize = 700 } in
   match session { defaults | fragmentSize = 1000 } echo (roundTrips small) with
   | Err why -> failWith why
   | Ok (back, closed) -> assertEq back expected "each echoed, in pieces"
@@ -239,7 +239,7 @@ def expected : [Result Error Message] =
   in match rawSession (\s -> acceptWith defaults s) client with
      | Err why -> failWith why
      | Ok (answer, refused) ->
-         (let a = assertTrue (S.startsWith "HTTP/1.1 426" answer) "426" in
+         (let a = assertTrue (S.startsWith "HTTP/1.1 426 Upgrade Required" answer) "426" in
           let b = assertTrue (S.contains "Sec-WebSocket-Version: 13" answer) "says which" in
           assertTrue
             (match refused with | Err (Handshake _) -> True | _ -> False)
@@ -254,8 +254,9 @@ fun portOf (url : String) : Int =
 
 -- `wss://`: the same messages over TLS, the server's certificate made by
 -- `tests/tls/ca.pem`, an authority made for these tests and trusted for
--- them alone. Its key and the server's are in the repository on purpose:
--- they guard nothing.
+-- them alone. The server's key is in the repository on purpose, and guards
+-- nothing; the authority's was thrown away once it had signed, so nothing
+-- else can be made to pass for it.
 @test fun overTls () =
   let script =
     \s ->

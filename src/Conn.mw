@@ -16,7 +16,7 @@ use Std.Net as Net
 use Std.Net (Net, Stream, Listener)
 use Std.Tls as Tls
 use Std.Random (Random, between)
-use Std.Time (Time, monotonic)
+use Std.Time (Time, monotonic, sleep)
 use Std.Thread as Thread
 use Std.String as S
 use Std.Collections.Vector as V
@@ -107,24 +107,33 @@ use Role.*
   -- A PEM file of one more certificate authority to trust for `wss://`,
   -- beside the usual roots; "" for none.
   authority : String,
-  -- How long, in milliseconds, the opening handshake may take.
+  -- How long, in milliseconds, the opening handshake may take in all.
   handshakeTimeout : Int,
   -- How long, in milliseconds, `close` waits for the peer's closing frame
   -- before it lets the stream go.
-  closeTimeout : Int
+  closeTimeout : Int,
+  -- How long, in milliseconds, one frame may take to write before the
+  -- write fails: a peer that reads nothing cannot hold a sender for ever.
+  writeTimeout : Int,
+  -- The most fragments one message may come in; more fails the connection
+  -- with 1009. Empty ones count too.
+  maxFragments : Int
 }
 
--- Messages of up to 16 MiB, unfragmented, no subprotocol, ten seconds for
--- the handshake and one for a close.
+-- Messages of up to 4 MiB, in up to 4096 fragments; sent unfragmented, with
+-- no subprotocol; ten seconds for the handshake and for a write, one for a
+-- close.
 @pub def defaults : Config =
   Config {
-    maxMessage = 16777216,
+    maxMessage = 4194304,
     fragmentSize = 0,
     protocols = [],
     headers = [],
     authority = "",
     handshakeTimeout = 10000,
-    closeTimeout = 1000
+    closeTimeout = 1000,
+    writeTimeout = 10000,
+    maxFragments = 4096
   }
 
 -- Where a connection is in its closing handshake.
@@ -148,9 +157,11 @@ use State.*
   -- What the client asked for: its target and headers. A client's socket
   -- has its own target here, and the server's answer's headers.
   request : Request,
-  -- Bytes read and not yet made into frames: `buffer`, then `parts`, which
-  -- are joined only when a frame could be read from them.
+  -- Bytes read and not yet made into frames: `buffer` from `pos`, then
+  -- `parts`, which are joined only when a frame could be read from them;
+  -- `size` bytes in all.
   buffer : #[UInt8],
+  pos : Int,
   parts : [#[UInt8]],
   size : Int,
   -- How many bytes a frame needs before reading one is worth trying.
@@ -159,6 +170,7 @@ use State.*
   partOp : Maybe Opcode,
   pieces : [#[UInt8]],
   pieceSize : Int,
+  fragments : Int,
   state : State
 }
 
@@ -187,45 +199,55 @@ fun socket
     protocol,
     request,
     buffer = rest,
+    pos = 0,
     parts = [],
     size = arrayLen rest,
     need = 2,
     partOp = None,
     pieces = [],
     pieceSize = 0,
+    fragments = 0,
     state = Open
   }
 
 -- --- opening ----------------------------------------------------------------
 
 -- A connection to `url`, `ws://` or `wss://`, with the `defaults`.
-@pub fun connect (url : String) : Result Error Socket ! { Net, Random | e } =
+@pub fun connect (url : String) : Result Error Socket ! { Net, Random, Time | e } =
   connectWith defaults url
 
--- A connection to `url`, by `c`.
-@pub fun connectWith (c : Config) (url : String) : Result Error Socket ! { Net, Random | e } =
+-- A connection to `url`, by `c`. A URL, a subprotocol or a header that
+-- could end a line of the handshake and start another is `Invalid`, and
+-- nothing is sent.
+@pub fun connectWith (c : Config) (url : String) : Result Error Socket ! { Net, Random, Time | e } =
   match Hs.parseUrl url with
   | Err why -> Err (Invalid why)
   | Ok (u : Url) ->
-      (match Net.connect u.host u.port with
-       | Err why -> Err (Io why)
-       | Ok plain ->
-           (match (if u.secure then Tls.connectTrusting plain u.host c.authority else Ok plain) with
-            | Err why -> (let x = Net.close plain in Err (Io why))
-            | Ok s ->
-                (match clientHandshake s c u with
-                 | Err e -> (let x = Net.close s in Err e)
-                 | Ok ws -> Ok ws)))
+      (match Hs.checkClient u c.protocols c.headers with
+       | Just why -> Err (Invalid why)
+       | None -> open u c)
+
+fun open (u : Url) (c : Config) : Result Error Socket ! { Net, Random, Time | e } =
+  (match Net.connect u.host u.port with
+   | Err why -> Err (Io why)
+   | Ok plain ->
+       (match (if u.secure then Tls.connectTrusting plain u.host c.authority else Ok plain) with
+        | Err why -> (let x = Net.close plain in Err (Io why))
+        | Ok s ->
+            (match clientHandshake s c u with
+             | Err e -> (let x = Net.close s in Err e)
+             | Ok ws -> Ok ws)))
 
 fun clientHandshake (s : Stream) (c : Config) (u : Url)
-    : Result Error Socket ! { Net, Random | e } =
+    : Result Error Socket ! { Net, Random, Time | e } =
+  let deadline = clock () + max 1 c.handshakeTimeout in
   let key = Hs.keyOf (randomBytes 16) in
   let text = Hs.request u key c.protocols c.headers in
-  let t = Net.setTimeout s c.handshakeTimeout in
+  let t = Net.setTimeout s (max 1 c.handshakeTimeout) in
   match Net.writeText s text with
   | Err why -> Err (Io why)
   | Ok _ ->
-      (match readHead s bytesEmpty 0 with
+      (match readHead s bytesEmpty 0 deadline with
        | Err e -> Err e
        | Ok (head, rest) ->
            (let h = Hs.parseHead (bytesToString head) in
@@ -244,38 +266,45 @@ fun clientHandshake (s : Stream) (c : Config) (u : Url)
 
 -- The handshake a client sent on `s`, a stream a listener took, answered:
 -- the connection, with the `defaults`.
-@pub fun accept (s : Stream) : Result Error Socket ! { Net | e } = acceptWith defaults s
+@pub fun accept (s : Stream) : Result Error Socket ! { Net, Time | e } = acceptWith defaults s
 
 -- The same, by `c`: the first subprotocol the client offers that
 -- `c.protocols` has is chosen.
-@pub fun acceptWith (c : Config) (s : Stream) : Result Error Socket ! { Net | e } =
-  let t = Net.setTimeout s c.handshakeTimeout in
-  match readHead s bytesEmpty 0 with
+@pub fun acceptWith (c : Config) (s : Stream) : Result Error Socket ! { Net, Time | e } =
+  let deadline = clock () + max 1 c.handshakeTimeout in
+  match readHead s bytesEmpty 0 deadline with
   | Err e -> (let x = Net.close s in Err e)
   | Ok (head, rest) ->
-      (let h = Hs.parseHead (bytesToString head) in
-       match Hs.checkRequest h with
-       | Err (status, why) ->
-           (let w = Net.writeText s (Hs.refusal status why) in
-            let x = Net.close s in
-            Err (Handshake why))
-       | Ok (req, key) ->
-           (let offered =
-              V.map
-                S.trim
-                (S.split "," (M.unwrapOr "" (Hs.header "Sec-WebSocket-Protocol" h.headers)))
-            in
-            let chosen = V.getOr "" (V.filter (\p -> V.elem p c.protocols) offered) 0 in
-            match Net.writeText s (Hs.response key chosen) with
-            | Err why -> (let x = Net.close s in Err (Io why))
-            | Ok _ -> (let t2 = Net.setTimeout s 0 in Ok (socket s Server c chosen req rest))))
+      (let text = bytesToString head in
+       let h = Hs.parseHead text in
+       let checked =
+         (match Hs.strictHead text with
+          | Just why -> Err (400, why)
+          | None -> Hs.checkRequest h)
+       in match checked with
+          | Err (status, why) ->
+              (let w = Net.writeText s (Hs.refusal status why) in
+               let x = Net.close s in
+               Err (Handshake why))
+          | Ok (req, key) ->
+              (let offered =
+                 V.map
+                   S.trim
+                   (S.split "," (M.unwrapOr "" (Hs.header "Sec-WebSocket-Protocol" h.headers)))
+               in
+               let chosen = V.getOr "" (V.filter (\p -> V.elem p c.protocols) offered) 0 in
+               let t = Net.setTimeout s (max 1 c.writeTimeout) in
+               match Net.writeText s (Hs.response key chosen) with
+               | Err why -> (let x = Net.close s in Err (Io why))
+               | Ok _ -> (let t2 = Net.setTimeout s 0 in Ok (socket s Server c chosen req rest))))
 
 -- Each connection `l` takes, its handshake answered and handed to `handler`
 -- on a thread of its own, until `l` is closed. A handshake that fails is
--- answered with its refusal and dropped.
+-- answered with its refusal and dropped. An accept that fails -- out of
+-- file handles, say -- is tried again after a tenth of a second.
 @pub fun serveOn (l : Listener) (c : Config) (handler : Socket -> () ! Eff) : () ! Eff =
   match Net.accept l with
-  | Err why -> if listenerClosed l then () else serveOn l c handler
+  | Err why -> if listenerClosed l then () else (let w = sleep 100 in serveOn l c handler)
   | Ok (s, _) ->
       (let t =
          Thread.spawn (\() ->
@@ -286,7 +315,7 @@ fun clientHandshake (s : Stream) (c : Config) (u : Url)
 
 -- The next connection `l` takes, its handshake answered: the socket, here,
 -- on this thread.
-@pub fun acceptOn (l : Listener) (c : Config) : Result Error Socket ! { Net | e } =
+@pub fun acceptOn (l : Listener) (c : Config) : Result Error Socket ! { Net, Time | e } =
   match Net.accept l with
   | Err why -> Err (Io why)
   | Ok (s, _) -> acceptWith c s
@@ -294,20 +323,27 @@ fun clientHandshake (s : Stream) (c : Config) (u : Url)
 fun listenerClosed (l : Listener) : Bool ! { Net | e } =
   match Net.port l with | Ok _ -> False | Err _ -> True
 
+-- The most a head may be.
+def maxHead : Int = 16384
+
 -- A head -- a request or status line, and headers -- and the bytes read past
--- it, which are the first of the frames.
-fun readHead (s : Stream) (have : #[UInt8]) (from : Int)
-    : Result Error (#[UInt8], #[UInt8]) ! { Net | e } =
+-- it, which are the first of the frames; by `deadline`, and at most
+-- `maxHead` bytes of it.
+fun readHead (s : Stream) (have : #[UInt8]) (from : Int) (deadline : Int)
+    : Result Error (#[UInt8], #[UInt8]) ! { Net, Time | e } =
   match blankAt have from with
   | Just i -> Ok (bytesSlice have 0 i, bytesSlice have (i + 4) (arrayLen have))
   | None ->
-      if arrayLen have > 16384 then Err (Handshake "the head is longer than 16 KiB")
+      let wait = deadline - clock () in
+      if arrayLen have >= maxHead then Err (Handshake "the head is longer than 16 KiB")
+      else if wait <= 0 then Err (Handshake "the handshake took too long")
       else
-        (match Net.read s 4096 with
+        (let t = Net.setTimeout s wait in
+         match Net.read s (min 4096 (maxHead - arrayLen have)) with
          | Err why -> Err (Handshake "reading the head: ${why}")
          | Ok more ->
              if arrayLen more == 0 then Err (Handshake "the connection closed during the handshake")
-             else readHead s (bytesConcat have more) (max 0 (arrayLen have - 3)))
+             else readHead s (bytesConcat have more) (max 0 (arrayLen have - 3)) deadline)
 
 fun blankAt (b : #[UInt8]) (i : Int) : Maybe Int =
   if i + 3 >= arrayLen b then None
@@ -317,7 +353,10 @@ fun blankAt (b : #[UInt8]) (i : Int) : Maybe Int =
     and arrayGet b (i + 3) == toUInt8 10 then Just i
   else blankAt b (i + 1)
 
--- `n` random bytes.
+-- `n` random bytes: the masking keys and the handshake's key, and the one
+-- place randomness comes from. RFC 6455 (section 10.3) asks for keys an
+-- attacker cannot predict, and `Std.Random` is SplitMix64, which is not
+-- that: when Std has a cryptographic source, it goes here.
 fun randomBytes (n : Int) : #[UInt8] ! { Random | e } =
   let rec go (acc : #[UInt8]) k =
     if k >= n then acc else go (bytesPush acc (between 0 256)) (k + 1)
@@ -327,6 +366,7 @@ fun randomBytes (n : Int) : #[UInt8] ! { Random | e } =
 
 fun writeFrame (ws : Socket) (f : Frame) : Result Error () ! { Net, Random | e } =
   let key = if ws.role == Client then randomBytes 4 else bytesEmpty in
+  let t = Net.setTimeout ws.stream (max 1 ws.config.writeTimeout) in
   match Net.write ws.stream (encode f key) with
   | Err why -> Err (Io why)
   | Ok _ -> Ok ()
@@ -351,8 +391,9 @@ fun writeData (ws : Socket) (op : Opcode) (payload : #[UInt8])
          | Ok _ -> if to >= n then Ok () else go to False
     in go 0 True
 
--- `m`, to the peer. A `Close` here starts the closing handshake without
--- waiting for the peer's answer: `close` is what waits.
+-- `m`, to the peer. A `Close` is `Invalid` here: `close` is what closes,
+-- since it is what marks the socket closed and waits for the peer's
+-- answer.
 @pub fun send (ws : Socket) (m : Message) : Result Error () ! { Net, Random | e } =
   match ws.state with
   | Done code why -> Err (Closed code why)
@@ -363,10 +404,7 @@ fun writeData (ws : Socket) (op : Opcode) (payload : #[UInt8])
        | Binary b -> writeData ws Opcode.Binary b
        | Ping b -> control ws Opcode.Ping b
        | Pong b -> control ws Opcode.Pong b
-       | Close code why ->
-           (match closePayload code why with
-            | Err e -> Err e
-            | Ok p -> control ws Opcode.Close p))
+       | Close code why -> Err (Invalid "a close is sent with `close`, not `send`"))
 
 fun control (ws : Socket) (op : Opcode) (b : #[UInt8]) : Result Error () ! { Net, Random | e } =
   if arrayLen b > maxControl then
@@ -494,15 +532,19 @@ fun message (ws : Socket) (f : Frame) : Result Error (Maybe Message, Socket) ! {
 fun piece (ws : Socket) (op : Opcode) (f : Frame)
     : Result Error (Maybe Message, Socket) ! { Net, Random | e } =
   let size = ws.pieceSize + arrayLen f.payload in
+  let count = ws.fragments + 1 in
   if size > ws.config.maxMessage then
     failWith ws 1009 "a message of more than the ${show ws.config.maxMessage} bytes allowed"
+  else if count > ws.config.maxFragments then
+    failWith ws 1009 "a message in more than ${show ws.config.maxFragments} fragments"
   else if not f.fin then
-    Ok (None, { ws | partOp = Just op, pieces = V.pushBack ws.pieces f.payload, pieceSize = size })
+    (let kept = if arrayLen f.payload == 0 then ws.pieces else V.pushBack ws.pieces f.payload in
+     Ok (None, { ws | partOp = Just op, pieces = kept, pieceSize = size, fragments = count }))
   else
     let whole =
       if V.isEmpty ws.pieces then f.payload else joinAll (V.pushBack ws.pieces f.payload)
     in
-    let after = { ws | partOp = None, pieces = [], pieceSize = 0 } in
+    let after = { ws | partOp = None, pieces = [], pieceSize = 0, fragments = 0 } in
     if op == Opcode.Text then
       (if Utf8.valid whole then Ok (Just (Text (bytesToString whole)), after)
        else failWith after 1007 "a text message that is not UTF-8")
@@ -565,19 +607,31 @@ fun nextFrame (ws : Socket) (deadline : Int)
      | Ok (False, after) -> Ok (None, after)
      | Ok (True, after) -> nextFrame after deadline)
   else
-    let b = if V.isEmpty ws.parts then ws.buffer else joinAll (V.pushFront ws.parts ws.buffer) in
-    let joined = { ws | buffer = b, parts = [] } in
-    match decode (rulesOf joined) b 0 with
+    let joined = gathered ws in
+    let b = joined.buffer in
+    match decode (rulesOf joined) b joined.pos with
     | Decoded.More need -> nextFrame { joined | need = need } deadline
     | Decoded.Got f used ->
-        Ok (
-          Just f,
-          { joined | buffer = bytesSlice b used (arrayLen b), size = joined.size - used, need = 2 }
-        )
+        (let left = joined.size - (used - joined.pos) in
+         let after =
+           if left == 0 then { joined | buffer = bytesEmpty, pos = 0, size = 0, need = 2 }
+           else { joined | pos = used, size = left, need = 2 }
+         in Ok (Just f, after))
     | Decoded.Bad code why ->
         (match failWith joined code why with
          | Err e -> Err e
          | Ok _ -> Err (Protocol code why))
+
+-- The bytes read so far as one buffer: as they are where there is one
+-- piece of them, joined once where there are more.
+fun gathered (ws : Socket) : Socket =
+  if V.isEmpty ws.parts then ws
+  else
+    let rest =
+      if ws.pos == 0 then ws.buffer else bytesSlice ws.buffer ws.pos (arrayLen ws.buffer)
+    in
+    let all = if arrayLen rest == 0 then ws.parts else V.pushFront ws.parts rest in
+    { ws | buffer = joinAll all, pos = 0, parts = [] }
 
 -- One more read into `ws`: `True` with what came, or `False` at `deadline`.
 fun readMore (ws : Socket) (deadline : Int) : Result Error (Bool, Socket) ! { Net, Time | e } =

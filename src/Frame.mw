@@ -79,6 +79,17 @@ use Std.St as St
 
 -- `payload` XORed with `key`, four bytes repeated over it: masking and
 -- unmasking are the same thing.
+-- The `n` bytes of `b` from `at`, unmasked with `key`: read in place, and
+-- copied once.
+fun unmaskAt (key : #[UInt8]) (b : #[UInt8]) (at : Int) (n : Int) : #[UInt8] =
+  if n == 0 then bytesEmpty
+  else
+    runSt (\() ->
+      let out = St.newArray n (toUInt8 0) in
+      let _ =
+        St.forRange 0 n (\i -> St.set out i (bitXor (arrayGet b (at + i)) (arrayGet key (i % 4))))
+      in St.freeze out)
+
 @pub fun mask (key : #[UInt8]) (payload : #[UInt8]) : #[UInt8] =
   let n = arrayLen payload in
   if n == 0 then payload
@@ -171,6 +182,8 @@ fun byte (b : #[UInt8]) (i : Int) : Int = toInt (arrayGet b i)
             else if len7 == 127 then bigLength b (at + 2) 0 0
             else len7
           in if len < 0 then Decoded.Bad 1002 "a 64-bit length with its top bit set"
+             else if (len7 == 126 and len < 126) or (len7 == 127 and len < 65536) then
+               Decoded.Bad 1002 "a length in more bytes than it needs"
              else if len > rules.maxPayload then
                Decoded.Bad
                  1009
@@ -178,9 +191,10 @@ fun byte (b : #[UInt8]) (i : Int) : Int = toInt (arrayGet b i)
              else if have < headLen + len then Decoded.More (headLen + len)
              else
                let start = at + headLen in
-               let raw = bytesSlice b start (start + len) in
-               let payload = if masked then mask (bytesSlice b (start - 4) start) raw else raw in
-               Decoded.Got (Frame { fin, opcode = op, payload }) (start + len)
+               let payload =
+                 if masked then unmaskAt (bytesSlice b (start - 4) start) b start len
+                 else bytesSlice b start (start + len)
+               in Decoded.Got (Frame { fin, opcode = op, payload }) (start + len)
 
 -- The eight bytes at `i` as a big-endian number: negative where the top bit
 -- is set, which RFC 6455 forbids.

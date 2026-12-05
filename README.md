@@ -45,7 +45,7 @@ failed with a close frame of the right code, and the call answers
 |---|---|
 | a reserved bit or opcode; a client frame not masked, or a server frame masked; a control frame fragmented or longer than 125 bytes; a continuation with nothing to continue, or a new message before the last ended; a close code no endpoint may send | 1002 |
 | a text message, or a close reason, that is not UTF-8 | 1007 |
-| a message larger than `maxMessage` (16 MiB unless set) | 1009 |
+| a message larger than `maxMessage` (4 MiB unless set), or in more fragments than `maxFragments` (4096) | 1009 |
 
 A failure is an `Error`: `Io` for the stream underneath, `Handshake`,
 `Protocol code why`, `Closed code why` for a connection that has ended
@@ -53,9 +53,20 @@ A failure is an `Error`: `Io` for the stream underneath, `Handshake`,
 cannot be sent. `errorMessage` says it in words and `closeCode` gives its
 code; `use WebSocket.Error.*` to match on it.
 
-Lengths in 7, 16 and 64 bits are read and written. A client masks every frame
-with four bytes from `Std.Random`. A stream that ends with no closing
-handshake is `Closed 1006`.
+Lengths in 7, 16 and 64 bits are read and written, and a length written in
+more bytes than it needs is refused with 1002. A stream that ends with no
+closing handshake is `Closed 1006`. A close goes with `close`, which marks
+the socket closed and waits for the peer's; `send` refuses one.
+
+**The randomness is not what RFC 6455 asks for.** A client masks its frames,
+and makes its handshake key, with bytes from `Std.Random`, which is
+SplitMix64 seeded from the clock: fast, but predictable to someone who can
+see enough of its output. RFC 6455 (section 10.3) asks for keys an attacker
+cannot predict, since masking is there to keep a client's frames from being
+read by proxies as requests of their own. Until Meadow's standard library has
+a cryptographic source of randomness, treat the masking as what it is: the
+form of the protocol, not its protection. Everything random comes from one
+function, so the change will be one line.
 
 ## Configuring
 
@@ -72,7 +83,18 @@ connectWith { defaults | maxMessage = 1048576, protocols = ["chat"] } url
 | `protocols` | the subprotocols a client offers, best first, or a server accepts; `protocolOf ws` is the one chosen |
 | `headers` | more headers for a client's handshake: an `Origin`, an `Authorization` |
 | `authority` | a PEM file of one more certificate authority to trust for `wss://` |
-| `handshakeTimeout`, `closeTimeout` | in milliseconds |
+| `maxFragments` | the most fragments one message may come in |
+| `handshakeTimeout` | how long the whole opening handshake may take, in milliseconds |
+| `writeTimeout` | how long one frame may take to write, in milliseconds: a peer that reads nothing cannot hold a sender for ever |
+| `closeTimeout` | how long `close` waits for the peer's closing frame, in milliseconds |
+
+A URL, a subprotocol or a header that could end a line of the handshake and
+start another -- a line break, a space in the target, a name that is not a
+token -- is `Invalid`, and nothing is sent. A server reads a head of at most
+16 KiB, and refuses one with a bare CR, a NUL, a folded line, a line with no
+colon, or other than one `Host` and one `Sec-WebSocket-Key`; it answers a
+method other than GET with 405 and `Allow: GET`, and an old version with 426
+Upgrade Required.
 
 ## A server
 

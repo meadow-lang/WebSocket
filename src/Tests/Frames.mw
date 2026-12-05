@@ -115,3 +115,12 @@ fun refused (r : Rules) (wire : #[UInt8]) : Int =
   let f = frame Opcode.Ping True (zeros 125) in
   let wire = encode f bytesEmpty in
   assertEq (decode fromServer wire 0) (Decoded.Got f 127) "125 bytes"
+
+-- A length must be written in as few bytes as it needs (RFC 6455 5.2).
+@test fun aLengthInMoreBytesThanItNeeds () =
+  let a =
+    assertEq (refused fromServer #[0x82, 0x7E, 0x00, 0x05, 0, 0, 0, 0, 0]) 1002 "5 in sixteen bits"
+  in assertEq
+       (refused fromServer #[0x82, 0x7F, 0, 0, 0, 0, 0, 0, 0x01, 0x00])
+       1002
+       "256 in sixty-four"

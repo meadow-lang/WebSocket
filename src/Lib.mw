@@ -10,8 +10,8 @@
 --     | Ok ws ->
 --         let _ = sendText ws "hello" in
 --         match receive ws with
---         | Ok (Text t, ws) -> let _ = println t in close ws 1000 "done"
---         | Ok (_, ws) -> close ws 1000 "done"
+--         | Ok (Text t, ws) -> let _ = println t in let _ = close ws 1000 "done" in ()
+--         | Ok (_, ws) -> let _ = close ws 1000 "done" in ()
 --         | Err e -> println (errorMessage e)
 --
 -- A connection is a `Socket`, and a `Socket` is a value: `receive` answers

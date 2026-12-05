@@ -61,6 +61,8 @@ use WebSocket.Sha1 (sha1)
       let target =
         if S.startsWith "?" path then "/" ++ path else if path == "" then "/" else path
       in if scheme != "ws" and scheme != "wss" then Err "`${scheme}` is not ws or wss"
+         else if not (V.all visible (S.chars url)) then
+           Err "a WebSocket URL has no spaces or control characters in it"
          else if S.contains "#" url then Err "a WebSocket URL has no fragment: `${url}`"
          else if authority == "" then Err "`${url}` has no host"
          else
@@ -73,6 +75,41 @@ use WebSocket.Sha1 (sha1)
                     Ok (Url { secure, host = unbracket (S.take authority j), port, target })
                 | None -> Err "`${authority}` has a port that is not a number")
            | None -> Ok (Url { secure, host = unbracket authority, port = defaultPort, target })
+
+-- Whether `c` is printable ASCII, not a space: what a URL is made of.
+fun visible (c : Char) : Bool = charCode c > 32 and charCode c < 127
+
+-- Whether `t` is an HTTP token (RFC 9110): what a header's name, and a
+-- subprotocol, has to be.
+@pub fun isToken (t : String) : Bool = t != "" and V.all tokenChar (S.chars t)
+
+fun tokenChar (c : Char) : Bool =
+  (c >= 'a' and c <= 'z')
+    or (c >= 'A' and c <= 'Z')
+    or (c >= '0' and c <= '9')
+    or V.elem c ['!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~']
+
+-- Whether `v` may be a header's value: no line break, no NUL, no other
+-- control character but a tab.
+@pub fun isHeaderValue (v : String) : Bool =
+  V.all (\c -> (charCode c >= 32 and charCode c != 127) or c == '\t') (S.chars v)
+
+-- Why a client's handshake for `u`, offering `protocols`, with the headers
+-- `extra`, cannot be sent as it is, if it cannot: a header or a protocol
+-- that could end its line and start another.
+@pub fun checkClient (u : Url) (protocols : [String]) (extra : [(String, String)]) : Maybe String =
+  if not (V.all visible (S.chars u.target)) then
+    Just "the target has a space or a control character in it"
+  else if not (V.all visible (S.chars u.host)) then
+    Just "the host has a space or a control character in it"
+  else
+    match V.find (\p -> not (isToken p)) protocols with
+    | Just p -> Just "the subprotocol `${p:?}` is not a token"
+    | None ->
+        (match V.find (\h -> not (isToken (fst h)) or not (isHeaderValue (snd h))) extra with
+         | Just (n, v) ->
+             Just "the header `${n:?}` has a name that is not a token, or a line break in its value"
+         | None -> None)
 
 -- Where the first of `seps` is in `s`, or its length.
 fun firstOf (seps : [String]) (s : String) : Int =
@@ -142,6 +179,18 @@ fun headLines (headers : [(String, String)]) : String =
 
 -- The head's text taken apart: lines split at `\r\n`, each header at its
 -- first colon.
+-- Why a request's head is not one a server should read, if it is not:
+-- a bare CR, a NUL, a header line with no colon, or one folded onto the
+-- line before (obs-fold, which RFC 9110 has a server refuse).
+@pub fun strictHead (text : String) : Maybe String =
+  let lines = V.drop (S.split "\r\n" text) 1 in
+  if S.contains "\r" (S.join "" (S.split "\r\n" text)) then Just "a bare CR"
+  else if S.contains "\0" text then Just "a NUL"
+  else if V.any (\l -> S.startsWith " " l or S.startsWith "\t" l) lines then
+    Just "a folded header line"
+  else if V.any (\l -> M.isNone (S.indexOf ":" l)) lines then Just "a header line with no colon"
+  else None
+
 @pub fun parseHead (text : String) : Head =
   let lines = S.split "\r\n" text in
   let headers =
@@ -199,7 +248,11 @@ fun headLines (headers : [(String, String)]) : String =
   let words = S.split " " h.start in
   let get = \n -> M.unwrapOr "" (header n h.headers) in
   let key = get "Sec-WebSocket-Key" in
+  let count = \n -> V.len (V.filter (\x -> S.toLower (fst x) == S.toLower n) h.headers) in
   if V.getOr "" words 0 != "GET" then Err (405, "a WebSocket handshake is a GET")
+  else if V.len words != 3 then Err (400, "not a request line")
+  else if count "Host" != 1 then Err (400, "a handshake has one Host header")
+  else if count "Sec-WebSocket-Key" != 1 then Err (400, "a handshake has one Sec-WebSocket-Key")
   else if V.getOr "" words 2 != "HTTP/1.1" then Err (400, "a WebSocket handshake is HTTP/1.1")
   else if not (hasToken "websocket" (get "Upgrade")) then Err (400, "no `Upgrade: websocket`")
   else if not (hasToken "upgrade" (get "Connection")) then Err (400, "no `Connection: Upgrade`")
@@ -218,8 +271,18 @@ fun keyIsNonce (key : String) : Bool =
   let chosen = if protocol == "" then "" else "Sec-WebSocket-Protocol: ${protocol}\r\n" in
   "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor key}\r\n${chosen}\r\n"
 
--- A refusal: `status`, and why, as text.
+-- A refusal: `status`, and why, as text. A 405 says the method allowed,
+-- and a 426 the version spoken.
 @pub fun refusal (status : Int) (why : String) : String =
-  let version = if status == 426 then "Sec-WebSocket-Version: 13\r\n" else "" in
+  let phrase =
+    if status == 405 then "Method Not Allowed"
+    else if status == 426 then "Upgrade Required"
+    else "Bad Request"
+  in
+  let extra =
+    if status == 426 then "Sec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n"
+    else if status == 405 then "Allow: GET\r\n"
+    else ""
+  in
   let body = why ++ "\n" in
-  "HTTP/1.1 ${show status} Bad Request\r\n${version}Content-Type: text/plain\r\nContent-Length: ${show (S.byteLength body)}\r\nConnection: close\r\n\r\n${body}"
+  "HTTP/1.1 ${show status} ${phrase}\r\n${extra}Content-Type: text/plain\r\nContent-Length: ${show (S.byteLength body)}\r\nConnection: close\r\n\r\n${body}"

@@ -10,3 +10,4 @@ mod Frames
 mod Handshakes
 mod Connections
 mod Violations
+mod Hardening
