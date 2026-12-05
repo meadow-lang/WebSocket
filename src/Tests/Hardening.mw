@@ -1,0 +1,193 @@
+-- What an audit found a connection had to refuse, and now does: lines
+-- slipped into the handshake, a handshake that never ends, a close sent as
+-- a message, a message in endless empty fragments, and heads a server
+-- should not read.
+
+use Std.Test (assertEq, assertTrue, failWith)
+use Std.String as S
+use Std.Net as Net
+use Std.Net (Stream)
+use Std.Time as Time
+use WebSocket.Conn
+use WebSocket.Conn.Message.*
+use WebSocket.Conn.Error.*
+use WebSocket.Frame (Rules, Decoded, decode)
+use WebSocket.Tests.Support (session, rawSession, next, nextMessage, raw)
+
+fun invalid (r : Result Error a) : Bool = match r with | Err (Invalid _) -> True | _ -> False
+
+-- Nothing is sent for these: each would have put a line of its own into
+-- the request. No server is listening, so anything sent would be `Io`.
+@test fun noLineCanBeSlippedIntoTheHandshake () =
+  let a =
+    assertTrue
+      (invalid
+         (connectWith
+            { defaults | headers = [("X-A", "1\r\nX-Injected: yes")] }
+            "ws://127.0.0.1:1/"))
+      "a header's value"
+  in
+  let b =
+    assertTrue
+      (invalid (connectWith { defaults | headers = [("X A", "1")] } "ws://127.0.0.1:1/"))
+      "a header's name"
+  in
+  let c =
+    assertTrue
+      (invalid
+         (connectWith { defaults | protocols = ["chat\r\nX-Injected3: yes"] } "ws://127.0.0.1:1/"))
+      "a subprotocol"
+  in assertTrue (invalid (connect "ws://h/ok?x=1 HTTP/1.1\r\nX-Injected4: yes")) "the URL"
+
+-- A server that answers a byte at a time, slowly: the handshake's timeout is
+-- for all of it, not for each read.
+@test fun aHandshakeHasOneDeadline () =
+  let script =
+    \s ->
+      let r = Net.read s 4096 in
+      let rec drip i =
+        if i > 40 then ()
+        else
+          (let w = Net.writeText s "H" in
+           let z = Time.sleep 100 in
+           drip (i + 1))
+      in drip 0
+  in
+  let client = \url -> Time.timed (\() -> connectWith { defaults | handshakeTimeout = 1000 } url) in
+  match rawSession script client with
+  | Err why -> failWith why
+  | Ok ((r, took), _) ->
+      (let a = assertTrue (match r with | Err (Handshake _) -> True | _ -> False) "it failed" in
+       assertTrue (took < 2500000000) "within about the second it was given")
+
+@test fun aCloseIsNotSentAsAMessage () =
+  let client =
+    \url ->
+      match connect url with
+      | Err e -> Err e
+      | Ok ws ->
+          (let r = send ws (Close 1000 "bye") in
+           let c = close ws 1000 "" in
+           r)
+  in match session defaults (\ws -> nextMessage ws) client with
+     | Err why -> failWith why
+     | Ok (r, seen) ->
+         (let a = assertTrue (invalid r) "refused" in
+          assertEq seen (Ok (Close 1000 "")) "and the real close came once")
+
+-- A message in more fragments than allowed, empty ones among them.
+@test fun tooManyFragments () =
+  let script =
+    \ws ->
+      let a = raw ws #[0x01, 0x00] in
+      let rec more i = if i >= 20 then () else (let b = raw ws #[0x00, 0x00] in more (i + 1)) in
+      let c = more 0 in
+      nextMessage ws
+  in
+  let client =
+    \url ->
+      match connectWith { defaults | maxFragments = 10 } url with
+      | Err e -> Err e
+      | Ok ws -> nextMessage ws
+  in match session defaults script client with
+     | Err why -> failWith why
+     | Ok (mine, theirs) ->
+         -- The server may see the close, or -- having written past what the
+         -- client read before it hung up -- a reset.
+         assertTrue (match mine with | Err (Protocol 1009 _) -> True | _ -> False) "1009"
+
+-- What a server answers a head it should not read.
+fun answerTo (head : String) : String ! Eff =
+  let client =
+    \url ->
+      match Net.connect "127.0.0.1" (portOf url) with
+      | Err why -> why
+      | Ok s ->
+          (let w = Net.writeText s head in
+           match Net.readText s 4096 with | Ok t -> t | Err why -> why)
+  in match rawSession (\s -> acceptWith defaults s) client with
+     | Err why -> why
+     | Ok (answer, _) -> answer
+
+fun portOf (url : String) : Int =
+  let rest = S.drop url 15 in
+  match S.indexOf "/" rest with
+  | Just i -> (match S.toInt (S.take rest i) with | Just p -> p | None -> 0)
+  | None -> 0
+
+def good : String =
+  "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+
+@test fun aServerReadsOnlyCleanHeads () =
+  let a =
+    assertTrue (S.startsWith "HTTP/1.1 101" (answerTo (good ++ "\r\n"))) "a clean one is taken"
+  in
+  let b =
+    assertTrue (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "Host: y\r\n\r\n"))) "two Hosts"
+  in
+  let c =
+    assertTrue
+      (S.startsWith
+         "HTTP/1.1 400"
+         (answerTo (good ++ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")))
+      "two keys"
+  in
+  let d =
+    assertTrue
+      (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X-A: 1\r\n folded\r\n\r\n")))
+      "obs-fold"
+  in
+  let e =
+    assertTrue (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "no colon here\r\n\r\n"))) "no colon"
+  in
+  let f =
+    assertTrue (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X-A: 1\r2\r\n\r\n"))) "a bare CR"
+  in
+  let post = answerTo ("POST" ++ S.drop good 3 ++ "\r\n") in
+  let g = assertTrue (S.startsWith "HTTP/1.1 405 Method Not Allowed" post) "405" in
+  assertTrue (S.contains "Allow: GET" post) "saying what is"
+
+-- A server that takes the connection and never answers TLS's ClientHello:
+-- the handshake's timeout covers TLS too.
+@test fun aSilentTlsServerTimesOut () =
+  let script = \s -> Time.sleep 3000 in
+  let client =
+    \url ->
+      Time.timed (\() -> connectWith { defaults | handshakeTimeout = 800 } ("wss" ++ S.drop url 2))
+  in match rawSession script client with
+     | Err why -> failWith why
+     | Ok ((r, took), _) ->
+         (let a =
+            assertTrue
+              (match r with
+               | Err (Io _) -> True
+               | Err (Handshake _) -> True
+               | _ -> False)
+              "it failed"
+          in assertTrue (took < 2500000000) "within about the time it was given")
+
+@test fun aServerReadsOnlyTokenNamesAndCleanLines () =
+  let a =
+    assertTrue
+      (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X-A: 1\nX-B: 2\r\n\r\n")))
+      "a bare LF"
+  in
+  let b =
+    assertTrue
+      (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "Origin : x\r\n\r\n")))
+      "a space before the colon"
+  in
+  let c =
+    assertTrue
+      (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X Y: z\r\n\r\n")))
+      "a space in the name"
+  in assertTrue
+       (S.startsWith "HTTP/1.1 400" (answerTo (good ++ "X-A: 1\x7F\r\n\r\n")))
+       "DEL in a value"
+
+-- A head longer than a server reads is told so, with 431.
+@test fun anOverLongHeadIs431 () =
+  let answer = answerTo (good ++ "X-Long: " ++ S.repeat "a" 20000 ++ "\r\n\r\n") in
+  assertTrue
+    (S.startsWith "HTTP/1.1 431 Request Header Fields Too Large" answer)
+    "431: ${S.take answer 40}"

@@ -1,0 +1,6 @@
+[package]
+name = "WebSocket"
+version = "0.1.0"
+
+[dependencies]
+Base64 = { git = "https://github.com/meadow-lang/Base64", version = "0.2.0" }

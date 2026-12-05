@@ -1,0 +1,306 @@
+-- The opening handshake, RFC 6455 section 4: an HTTP/1.1 upgrade.
+--
+-- The client asks, with sixteen random bytes in base64 as its key:
+--
+--   GET /chat HTTP/1.1
+--   Host: server.example.com
+--   Upgrade: websocket
+--   Connection: Upgrade
+--   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+--   Sec-WebSocket-Version: 13
+--
+-- and the server agrees with a 101, proving it read the request as a
+-- WebSocket one by hashing the key with a fixed GUID:
+--
+--   HTTP/1.1 101 Switching Protocols
+--   Upgrade: websocket
+--   Connection: Upgrade
+--   Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+--
+-- Everything here is pure: building the texts, and reading them.
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Maybe as M
+use Std.Tuple (fst, snd)
+use Base64 (standard, encode, decode)
+use WebSocket.Sha1 (sha1)
+
+-- The GUID RFC 6455 has a server append to the client's key.
+@pub def guid : String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+-- What a server answers a client's `key` with.
+@pub fun acceptFor (key : String) : String = encode standard (sha1 (stringToBytes (key ++ guid)))
+
+-- A key from sixteen bytes.
+@pub fun keyOf (nonce : #[UInt8]) : String = encode standard nonce
+
+-- --- URLs -------------------------------------------------------------------
+
+-- Where a `ws://` or `wss://` URL points: `wss://gateway.discord.gg/?v=10`
+-- is secure, host "gateway.discord.gg", port 443 and target "/?v=10".
+@derive(Debug, PartialEq)
+@pub record Url = {
+  secure : Bool,
+  host : String,
+  port : Int,
+  target : String
+}
+
+-- `url` taken apart, or why it is not a WebSocket URL. A fragment is not
+-- allowed (RFC 6455 section 3).
+@pub fun parseUrl (url : String) : Result String Url =
+  match S.indexOf "://" url with
+  | None -> Err "`${url}` has no scheme: write `ws://` or `wss://`"
+  | Just i ->
+      let scheme = S.toLower (S.take url i) in
+      let rest = S.drop url (i + 3) in
+      let cut = firstOf ["/", "?"] rest in
+      let authority = S.take rest cut in
+      let path = S.drop rest cut in
+      let target =
+        if S.startsWith "?" path then "/" ++ path else if path == "" then "/" else path
+      in if scheme != "ws" and scheme != "wss" then Err "`${scheme}` is not ws or wss"
+         else if not (V.all visible (S.chars url)) then
+           Err "a WebSocket URL has no spaces or control characters in it"
+         else if S.contains "#" url then Err "a WebSocket URL has no fragment: `${url}`"
+         else if authority == "" then Err "`${url}` has no host"
+         else
+           let secure = scheme == "wss" in
+           let defaultPort = if secure then 443 else 80 in
+           match lastColon authority with
+           | Just j ->
+               (match S.toInt (S.drop authority (j + 1)) with
+                | Just port ->
+                    Ok (Url { secure, host = unbracket (S.take authority j), port, target })
+                | None -> Err "`${authority}` has a port that is not a number")
+           | None -> Ok (Url { secure, host = unbracket authority, port = defaultPort, target })
+
+-- Whether `c` is printable ASCII, not a space: what a URL is made of.
+fun visible (c : Char) : Bool = charCode c > 32 and charCode c < 127
+
+-- Whether `t` is an HTTP token (RFC 9110): what a header's name, and a
+-- subprotocol, has to be.
+@pub fun isToken (t : String) : Bool = t != "" and V.all tokenChar (S.chars t)
+
+fun tokenChar (c : Char) : Bool =
+  (c >= 'a' and c <= 'z')
+    or (c >= 'A' and c <= 'Z')
+    or (c >= '0' and c <= '9')
+    or V.elem c ['!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~']
+
+-- Whether `v` may be a header's value: no line break, no NUL, no other
+-- control character but a tab.
+@pub fun isHeaderValue (v : String) : Bool =
+  V.all (\c -> (charCode c >= 32 and charCode c != 127) or c == '\t') (S.chars v)
+
+-- Why a client's handshake for `u`, offering `protocols`, with the headers
+-- `extra`, cannot be sent as it is, if it cannot: a header or a protocol
+-- that could end its line and start another.
+@pub fun checkClient (u : Url) (protocols : [String]) (extra : [(String, String)]) : Maybe String =
+  if not (V.all visible (S.chars u.target)) then
+    Just "the target has a space or a control character in it"
+  else if not (V.all visible (S.chars u.host)) then
+    Just "the host has a space or a control character in it"
+  else
+    match V.find (\p -> not (isToken p)) protocols with
+    | Just p -> Just "the subprotocol `${p:?}` is not a token"
+    | None ->
+        (match V.find (\h -> not (isToken (fst h)) or not (isHeaderValue (snd h))) extra with
+         | Just (n, v) ->
+             Just "the header `${n:?}` has a name that is not a token, or a line break in its value"
+         | None -> None)
+
+-- Where the first of `seps` is in `s`, or its length.
+fun firstOf (seps : [String]) (s : String) : Int =
+  V.foldl
+    (\best sep ->
+      match S.indexOf sep s with
+      | Just i -> min best i
+      | None -> best)
+    (S.byteLength s)
+    seps
+
+-- The colon before a port: the last one, and not inside `[...]`, an IPv6
+-- address's brackets.
+fun lastColon (a : String) : Maybe Int =
+  let close = M.unwrapOr (0 - 1) (lastIndex "]" a) in
+  match lastIndex ":" a with
+  | Just j -> if j > close then Just j else None
+  | None -> None
+
+fun lastIndex (needle : String) (s : String) : Maybe Int =
+  let rec go from found =
+    match S.indexOfFrom needle s from with
+    | Just i -> go (i + 1) (Just i)
+    | None -> found
+  in go 0 None
+
+fun unbracket (h : String) : String =
+  if S.startsWith "[" h and S.endsWith "]" h then S.slice h 1 (S.byteLength h - 1) else h
+
+-- The `Host` header's value: the port only where it is not the scheme's own.
+@pub fun hostHeader (u : Url) : String =
+  let h = if S.contains ":" u.host then "[${u.host}]" else u.host in
+  if (u.secure and u.port == 443) or (not u.secure and u.port == 80) then h
+  else "${h}:${show u.port}"
+
+-- --- the client's side ------------------------------------------------------
+
+-- The request, with the client's `key`, the subprotocols it offers, and any
+-- more headers it wants sent.
+@pub fun request (u : Url) (key : String) (protocols : [String]) (extra : [(String, String)])
+    : String =
+  let offered =
+    if V.isEmpty protocols then [] else [("Sec-WebSocket-Protocol", S.join ", " protocols)]
+  in
+  let headers =
+    V.concat [
+      [
+        ("Host", hostHeader u),
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", key),
+        ("Sec-WebSocket-Version", "13")
+      ],
+      offered,
+      extra
+    ]
+  in "GET ${u.target} HTTP/1.1\r\n${headLines headers}\r\n"
+
+fun headLines (headers : [(String, String)]) : String =
+  S.concatAll (V.map (\h -> match h with | (n, v) -> "${n}: ${v}\r\n") headers)
+
+-- A head: its start line and its headers.
+@pub record Head = {
+  start : String,
+  headers : [(String, String)]
+}
+
+-- Why a request's head is not one a server should read, if it is not:
+-- a bare CR or LF, a NUL, a line folded onto the one before (obs-fold,
+-- which RFC 9110 has a server refuse), a line with no colon, a name that is
+-- not a token (`Host :`, `X Y:`), or a value with a control character in it.
+@pub fun strictHead (text : String) : Maybe String =
+  let all = S.split "\r\n" text in
+  let lines = V.drop all 1 in
+  if V.any (\l -> S.contains "\r" l) all then Just "a bare CR"
+  else if V.any (\l -> S.contains "\n" l) all then Just "a bare LF"
+  else if S.contains "\0" text then Just "a NUL"
+  else if V.any (\l -> S.startsWith " " l or S.startsWith "\t" l) lines then
+    Just "a folded header line"
+  else
+    V.foldl
+      (\found l ->
+        match found with
+        | Just why -> Just why
+        | None ->
+            (match S.indexOf ":" l with
+             | None -> Just "a header line with no colon"
+             | Just i ->
+                 if not (isToken (S.take l i)) then Just "a header name that is not a token"
+                 else if not (isHeaderValue (S.drop l (i + 1))) then
+                   Just "a control character in a header"
+                 else None))
+      None
+      lines
+
+-- The head's text taken apart: lines split at `\r\n`, each header at its
+-- first colon, its name as it is and its value without the spaces around
+-- it.
+@pub fun parseHead (text : String) : Head =
+  let lines = S.split "\r\n" text in
+  let headers =
+    V.concatMap
+      (\l ->
+        match S.indexOf ":" l with
+        | Just i -> [(S.take l i, S.trim (S.drop l (i + 1)))]
+        | None -> [])
+      (V.drop lines 1)
+  in Head { start = V.getOr "" lines 0, headers }
+
+-- The first header of that name, whatever its case.
+@pub fun header (name : String) (headers : [(String, String)]) : Maybe String =
+  let want = S.toLower name in
+  M.map snd (V.find (\h -> S.toLower (fst h) == want) headers)
+
+-- Whether a comma-separated header holds `token`, whatever its case.
+@pub fun hasToken (token : String) (value : String) : Bool =
+  V.any (\t -> S.toLower (S.trim t) == S.toLower token) (S.split "," value)
+
+-- Whether the server's answer `h` accepts the client's `key` having offered
+-- `protocols`: `Ok` of the subprotocol it chose ("" for none), or why not.
+@pub fun checkResponse (h : Head) (key : String) (protocols : [String]) : Result String String =
+  let words = S.split " " h.start in
+  let status = V.getOr "" words 1 in
+  let get = \n -> M.unwrapOr "" (header n h.headers) in
+  if not (S.startsWith "HTTP/1.1" h.start) then Err "not an HTTP/1.1 response: `${h.start}`"
+  else if status != "101" then Err "the server answered `${h.start}`, not 101 Switching Protocols"
+  else if S.toLower (get "Upgrade") != "websocket" then
+    Err "the server did not upgrade to websocket"
+  else if not (hasToken "upgrade" (get "Connection")) then
+    Err "the server's Connection header does not say Upgrade"
+  else if get "Sec-WebSocket-Accept" != acceptFor key then
+    Err "the server's Sec-WebSocket-Accept does not match the key"
+  else if get "Sec-WebSocket-Extensions" != "" then
+    Err "the server chose an extension (${get "Sec-WebSocket-Extensions"}), and none was offered"
+  else
+    let chosen = get "Sec-WebSocket-Protocol" in
+    if chosen != "" and not (V.elem chosen protocols) then
+      Err "the server chose the subprotocol `${chosen}`, which was not offered"
+    else Ok chosen
+
+-- --- the server's side ------------------------------------------------------
+
+-- What a client asked to connect to: the target it named and its headers.
+@derive(Debug, PartialEq)
+@pub record Request = {
+  target : String,
+  headers : [(String, String)]
+}
+
+-- Whether the request `h` is a WebSocket handshake a server can take: `Ok`
+-- of it and its key, or the status and why not.
+@pub fun checkRequest (h : Head) : Result (Int, String) (Request, String) =
+  let words = S.split " " h.start in
+  let get = \n -> M.unwrapOr "" (header n h.headers) in
+  let key = get "Sec-WebSocket-Key" in
+  let count = \n -> V.len (V.filter (\x -> S.toLower (fst x) == S.toLower n) h.headers) in
+  if V.getOr "" words 0 != "GET" then Err (405, "a WebSocket handshake is a GET")
+  else if V.len words != 3 then Err (400, "not a request line")
+  else if count "Host" != 1 then Err (400, "a handshake has one Host header")
+  else if count "Sec-WebSocket-Key" != 1 then Err (400, "a handshake has one Sec-WebSocket-Key")
+  else if V.getOr "" words 2 != "HTTP/1.1" then Err (400, "a WebSocket handshake is HTTP/1.1")
+  else if not (hasToken "websocket" (get "Upgrade")) then Err (400, "no `Upgrade: websocket`")
+  else if not (hasToken "upgrade" (get "Connection")) then Err (400, "no `Connection: Upgrade`")
+  else if get "Sec-WebSocket-Version" != "13" then Err (426, "only version 13 is spoken")
+  else if not (keyIsNonce key) then
+    Err (400, "the Sec-WebSocket-Key is not sixteen bytes in base64")
+  else Ok (Request { target = V.getOr "/" words 1, headers = h.headers }, key)
+
+fun keyIsNonce (key : String) : Bool =
+  match decode standard key with
+  | Ok b -> arrayLen b == 16
+  | Err _ -> False
+
+-- The server's 101 for `key`, with the subprotocol it chose ("" for none).
+@pub fun response (key : String) (protocol : String) : String =
+  let chosen = if protocol == "" then "" else "Sec-WebSocket-Protocol: ${protocol}\r\n" in
+  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor key}\r\n${chosen}\r\n"
+
+-- A refusal: `status`, and why, as text. A 405 says the method allowed,
+-- and a 426 the version spoken.
+@pub fun refusal (status : Int) (why : String) : String =
+  let phrase =
+    if status == 405 then "Method Not Allowed"
+    else if status == 426 then "Upgrade Required"
+    else if status == 431 then "Request Header Fields Too Large"
+    else "Bad Request"
+  in
+  let extra =
+    if status == 426 then "Sec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n"
+    else if status == 405 then "Allow: GET\r\n"
+    else ""
+  in
+  let body = why ++ "\n" in
+  "HTTP/1.1 ${show status} ${phrase}\r\n${extra}Content-Type: text/plain\r\nContent-Length: ${show (S.byteLength body)}\r\nConnection: close\r\n\r\n${body}"

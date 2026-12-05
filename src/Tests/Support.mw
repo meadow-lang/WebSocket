@@ -1,0 +1,62 @@
+-- What the connection tests share: a server on a free port of 127.0.0.1
+-- that runs a script on the one connection it takes, on a thread of its
+-- own, while the test is the client.
+
+use Std.Net as Net
+use Std.Net (Net, Listener, Stream)
+use Std.Thread as Thread
+use WebSocket.Conn (Socket, Message, Error, Config, acceptWith, receiveWithin, errorMessage)
+use WebSocket.Conn.Error (Invalid)
+
+-- `script` serving the first connection to a new listener, by `c`, and
+-- `client` given the listener's URL: what each answered.
+@pub(pkg) fun session (c : Config) (script : Socket -> a ! Eff) (client : String -> b ! Eff)
+    : Result String (b, a) ! Eff =
+  rawSession
+    (\s ->
+      match acceptWith c s with
+      | Err e -> Err (errorMessage e)
+      | Ok ws -> Ok (script ws))
+    (\url -> client url)
+    |> flatten
+
+fun flatten (r : Result String (b, Result String a)) : Result String (b, a) =
+  match r with
+  | Err why -> Err why
+  | Ok (mine, Err why) -> Err "the server: ${why}"
+  | Ok (mine, Ok theirs) -> Ok (mine, theirs)
+
+-- The same with the stream as it was accepted, before any handshake.
+@pub(pkg) fun rawSession (script : Stream -> a ! Eff) (client : String -> b ! Eff)
+    : Result String (b, a) ! Eff =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> Err "listen: ${why}"
+  | Ok l ->
+      (match Net.port l with
+       | Err why -> Err "port: ${why}"
+       | Ok p ->
+           (let server =
+              Thread.spawn (\() ->
+                match Net.accept l with
+                | Err why -> Err "accept: ${why}"
+                | Ok (s, _) -> (let t = Net.setTimeout s 5000 in Ok (script s)))
+            in
+            let mine = client "ws://127.0.0.1:${show p}/test" in
+            let x = Net.closeListener l in
+            match Thread.await server with
+            | Err why -> Err why
+            | Ok theirs -> Ok (mine, theirs)))
+
+-- The next message within five seconds.
+@pub(pkg) fun next (ws : Socket) : Result Error (Message, Socket) ! Eff =
+  match receiveWithin 5000 ws with
+  | Err e -> Err e
+  | Ok (None, _) -> Err (Invalid "nothing came within five seconds")
+  | Ok (Just m, after) -> Ok (m, after)
+
+-- Just the next message, or the error.
+@pub(pkg) fun nextMessage (ws : Socket) : Result Error Message ! Eff =
+  match next ws with | Err e -> Err e | Ok (m, _) -> Ok m
+
+-- Bytes to the peer as they are: frames made by hand.
+@pub(pkg) fun raw (ws : Socket) (b : #[UInt8]) : () ! Eff = let r = Net.write ws.stream b in ()

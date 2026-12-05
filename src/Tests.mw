@@ -1,0 +1,13 @@
+-- The package's tests: the hash and the UTF-8 check against published
+-- vectors, frames against RFC 6455's examples, and connections against a
+-- server on 127.0.0.1 -- this package's own, or one that writes bytes by
+-- hand to break the protocol on purpose.
+
+mod Support
+mod Digests
+mod Encoding
+mod Frames
+mod Handshakes
+mod Connections
+mod Violations
+mod Hardening

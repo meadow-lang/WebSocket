@@ -1,0 +1,28 @@
+-- The UTF-8 check: what RFC 3629 allows, and the forms it does not.
+
+use Std.Test (assertTrue, assertFalse)
+use WebSocket.Utf8 (valid)
+
+fun ok (b : #[UInt8]) (what : String) : () ! { Test | e } = assertTrue (valid b) what
+
+fun bad (b : #[UInt8]) (what : String) : () ! { Test | e } = assertFalse (valid b) what
+
+@test fun wellFormed () =
+  let a = ok (stringToBytes "") "empty" in
+  let b = ok (stringToBytes "hello") "ASCII" in
+  let c = ok (stringToBytes "κόσμε") "Greek" in
+  let d = ok #[0xF0, 0x9F, 0x98, 0x80] "an emoji, four bytes" in
+  let e = ok #[0xED, 0x9F, 0xBF] "U+D7FF, just below the surrogates" in
+  let f = ok #[0xEE, 0x80, 0x80] "U+E000, just above them" in
+  ok #[0xF4, 0x8F, 0xBF, 0xBF] "U+10FFFF, the last"
+
+@test fun illFormed () =
+  let a = bad #[0x80] "a lone continuation byte" in
+  let b = bad #[0xC0, 0x80] "an overlong NUL" in
+  let c = bad #[0xE0, 0x80, 0xAF] "an overlong slash" in
+  let d = bad #[0xED, 0xA0, 0x80] "a surrogate" in
+  let e = bad #[0xF4, 0x90, 0x80, 0x80] "past U+10FFFF" in
+  let f = bad #[0xF5, 0x80, 0x80, 0x80] "a lead byte no sequence starts with" in
+  let g = bad #[0xE2, 0x82] "a sequence cut short" in
+  let h = bad #[0xCE, 0xBA, 0xE1, 0xBD] "cut short after a good character" in
+  bad #[0xFF] "0xFF"
